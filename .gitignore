@@ -23,4 +23,5 @@ teleop/data/
 episode_0*
 .vscode/
 *.pkl
-/.venv-inspire/*.usd
+/.venv-inspire/
+*.usd
