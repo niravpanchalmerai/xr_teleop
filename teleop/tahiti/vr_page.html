@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tahiti D1 VR</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #16181d; color: #eef1f6; font: 18px system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #ui { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 16px; text-align: center; }
+  h1 { font-size: 28px; margin: 0; }
+  p { margin: 0; max-width: 34em; line-height: 1.4; }
+  button { font: inherit; font-weight: 600; padding: 16px 40px; border: 0; border-radius: 12px; background: #4c9aff; color: #06121f; }
+  button:disabled { background: #454b57; color: #9aa2b1; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="ui">
+  <h1>Tahiti D1 simulation</h1>
+  <p id="message">Loading the robot...</p>
+  <button id="enter" disabled>Enter VR</button>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById("view");
+  const ui = document.getElementById("ui");
+  const message = document.getElementById("message");
+  const enter = document.getElementById("enter");
+  const gl = canvas.getContext("webgl2", {xrCompatible: true, antialias: true, alpha: false});
+
+  // --- connection to the laptop -------------------------------------------------
+  const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/tahiti-xr";
+  let ws = null, lastConnect = -1e9;
+  let body = null, links = null, statusLines = ["Connecting to the laptop"], statusDirty = true;
+  // "immersive": the camera picture fills your view at the camera's own field of view,
+  // as if looking out of the robot's head. "ego": a screen ahead of you.
+  let view = {mode: "ego"};
+  // Where the robot's head camera points: {forward: [x, z] (calibrated straight ahead), yaw (+left),
+  // pitch (+down)}, or null before calibration. Immersive video is drawn in that direction, so
+  // you see the robot's head follow yours (and the picture's edge past its limits).
+  let cameraAim = null;
+  const send = (m) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+  const connect = () => {
+    const now = performance.now();
+    if ((ws && ws.readyState <= 1) || now - lastConnect < 1000) return;
+    lastConnect = now;
+    try {
+      ws = new WebSocket(url);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => send({k: "status", text: session ? "reconnected in VR" : "page open, not in VR"});
+      ws.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer) { onVideo(event.data); return; }
+        const data = JSON.parse(event.data);
+        if (data.body) body = new Float32Array(data.body);
+        if (data.links) links = data.links;
+        if (data.status) { statusLines = data.status; statusDirty = true; }
+        if (data.view) view = data.view;
+        if ("camera" in data) cameraAim = data.camera;
+      };
+    } catch (e) { /* retried below */ }
+  };
+  // Robot head camera: JPEG frames as binary messages, newest wins.
+  let videoTexture = null, videoAspect = 4 / 3, videoT = -1e9, decoding = false;
+  const onVideo = (buffer) => {
+    if (decoding || typeof createImageBitmap !== "function") return;
+    decoding = true;
+    createImageBitmap(new Blob([buffer], {type: "image/jpeg"})).then((bitmap) => {
+      if (!videoTexture) videoTexture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, videoTexture);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      videoAspect = bitmap.width / bitmap.height;
+      videoT = performance.now();
+      bitmap.close();
+    }).catch(() => {}).finally(() => { decoding = false; });
+  };
+  // Robot head camera over WebRTC (H.264), straight from the camera server on the robot
+  // (teleimager's /offer). About 3 Mbit/s and one Wi-Fi hop, where the JPEGs through the
+  // laptop took ~19 Mbit/s and stalled the robot's joint data. No picture in 8 s (the robot's
+  // certificate not accepted yet, say): ask the laptop for the JPEG path instead.
+  const RTC_FIRST_FRAME_MS = 8000, RTC_RETRY_MS = 3000;
+  const rtc = {pc: null, video: null, url: null, started: -1e9, frameT: -1e9, lastTime: -1, uploaded: -1, failed: false};
+  const rtcStop = () => { if (rtc.pc) { try { rtc.pc.close(); } catch (e) {} } rtc.pc = null; };
+  const rtcStart = async () => {
+    rtcStop();
+    rtc.started = performance.now();
+    rtc.lastTime = 0;   // frames decoded on this connection
+    const pc = new RTCPeerConnection();
+    rtc.pc = pc;
+    pc.addTransceiver("video", {direction: "recvonly"});
+    pc.ontrack = (evt) => {
+      if (evt.track.kind !== "video") return;
+      if (!rtc.video) {
+        rtc.video = document.createElement("video");
+        rtc.video.muted = true; rtc.video.autoplay = true; rtc.video.playsInline = true;
+        rtc.video.setAttribute("playsinline", "");
+        // In the page (some browsers only decode attached videos) but out of sight.
+        rtc.video.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none";
+        document.body.appendChild(rtc.video);
+      }
+      rtc.video.srcObject = evt.streams[0] || new MediaStream([evt.track]);
+      rtc.video.play().catch(() => {});
+    };
+    try {
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === "complete") return resolve();
+        const done = () => {
+          if (pc.iceGatheringState === "complete") { pc.removeEventListener("icegatheringstatechange", done); resolve(); }
+        };
+        pc.addEventListener("icegatheringstatechange", done);
+        setTimeout(resolve, 2000);
+      });
+      const res = await fetch(rtc.url, {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({sdp: pc.localDescription.sdp, type: pc.localDescription.type, codec: null})});
+      if (!res.ok) throw new Error("offer refused, HTTP " + res.status);
+      if (rtc.pc !== pc) return;
+      await pc.setRemoteDescription(await res.json());
+    } catch (e) {
+      send({k: "status", text: "WebRTC video: " + e + " (camera server " + (view.webrtc_upstream || "?") + ")"});
+    }
+  };
+  // New frames are counted from WebRTC's own statistics (frames decoded). The video element's
+  // clock is no use: on a live stream it keeps running after the frames stop.
+  let statsBusy = false;
+  setInterval(() => {
+    const pc = rtc.pc;
+    if (!pc || statsBusy || rtc.failed) return;
+    statsBusy = true;
+    pc.getStats().then((stats) => {
+      stats.forEach((s) => {
+        if (s.type === "inbound-rtp" && (s.kind === "video" || s.mediaType === "video") && pc === rtc.pc) {
+          const n = s.framesDecoded || 0;
+          if (n > rtc.lastTime) { rtc.lastTime = n; rtc.frameT = performance.now(); }
+        }
+      });
+    }).catch(() => {}).finally(() => { statsBusy = false; });
+  }, 50);
+  setInterval(() => {   // reconnects and the fallback (also before entering VR)
+    if (rtc.failed || !view.webrtc) return;
+    const now = performance.now();
+    if (rtc.url !== view.webrtc) { rtc.url = view.webrtc; rtcStart(); return; }
+    if (rtc.frameT < 0 && now - rtc.started > RTC_FIRST_FRAME_MS) {
+      rtc.failed = true; rtcStop();
+      send({k: "video", fallback: true});
+      send({k: "status", text: "WebRTC video gave no picture in 8 s: using JPEG through the laptop"});
+    } else if (rtc.frameT > 0 && now - rtc.frameT > RTC_RETRY_MS && now - rtc.started > RTC_RETRY_MS) {
+      rtcStart();   // the stream died: reconnect
+    }
+  }, 30);
+  const rtcUpload = () => {   // newest WebRTC frame into the video texture; from the draw loop
+    const v = rtc.video;
+    if (rtc.failed || !v || rtc.frameT < 0 || rtc.uploaded === rtc.frameT || !v.videoWidth) return;
+    if (!videoTexture) videoTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, videoTexture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    videoAspect = v.videoWidth / v.videoHeight;
+    videoT = rtc.frameT;
+    rtc.uploaded = rtc.frameT;
+  };
+  // Read-only view of the video state, for tests and the browser console.
+  window.__tahitiVideo = () => ({webrtc: !!view.webrtc, failed: rtc.failed, rtcFrameMs: rtc.frameT, videoMs: videoT,
+                                 now: performance.now(), width: rtc.video ? rtc.video.videoWidth : 0});
+  // How old the picture is, for the laptop: it freezes the arms when the video stops.
+  setInterval(() => {
+    const last = Math.max(videoT, rtc.frameT);
+    if (last > 0) send({k: "video", age: Math.max(0, performance.now() - last) / 1000});   // nothing before a first picture
+  }, 200);
+  connect();
+  setInterval(connect, 1000);
+
+  // --- drawing ------------------------------------------------------------------
+  const program = (vs, fs) => {
+    const p = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      gl.attachShader(p, s);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  };
+  const robotProgram = program(`#version 300 es
+    in vec3 aPos; in vec3 aNormal; uniform mat4 uViewProj, uModel; out vec3 vNormal;
+    void main() { vNormal = mat3(uModel) * aNormal; gl_Position = uViewProj * uModel * vec4(aPos, 1.0); }`,
+    `#version 300 es
+    precision mediump float; in vec3 vNormal; uniform vec3 uColor; out vec4 color;
+    void main() {
+      vec3 n = normalize(vNormal);
+      float light = 0.38 + 0.30 * (n.y * 0.5 + 0.5) + 0.48 * max(dot(n, normalize(vec3(0.35, 0.85, 0.4))), 0.0);
+      color = vec4(uColor * light, 1.0);
+    }`);
+  const panelProgram = program(`#version 300 es
+    in vec2 aPos; uniform mat4 uViewProj, uModel; out vec2 vUv;
+    void main() { vUv = vec2(aPos.x + 0.5, 0.5 - aPos.y); gl_Position = uViewProj * uModel * vec4(aPos, 0.0, 1.0); }`,
+    `#version 300 es
+    precision mediump float; in vec2 vUv; uniform sampler2D uTex; out vec4 color;
+    void main() { color = texture(uTex, vUv); }`);
+  const uniforms = (p, names) => Object.fromEntries(names.map((n) => [n, gl.getUniformLocation(p, n)]));
+  const robotU = uniforms(robotProgram, ["uViewProj", "uModel", "uColor"]);
+  const panelU = uniforms(panelProgram, ["uViewProj", "uModel", "uTex"]);
+
+  const mul = (a, b) => {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+      o[c * 4 + r] = a[r] * b[c * 4] + a[r + 4] * b[c * 4 + 1] + a[r + 8] * b[c * 4 + 2] + a[r + 12] * b[c * 4 + 3];
+    return o;
+  };
+  const compose = (d, i) => {     // [x y z qx qy qz qw] at row i
+    const x = d[i + 3], y = d[i + 4], z = d[i + 5], w = d[i + 6];
+    return new Float32Array([
+      1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 0,
+      2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w), 0,
+      2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y), 0,
+      d[i], d[i + 1], d[i + 2], 1]);
+  };
+
+  let meshes = [];
+  const loadRobot = async () => {
+    const [meta, data] = await Promise.all([
+      fetch("tahiti-robot.json", {cache: "no-store"}).then((r) => r.json()),
+      fetch("tahiti-robot.bin", {cache: "no-store"}).then((r) => r.arrayBuffer())]);
+    gl.useProgram(robotProgram);
+    const aPos = gl.getAttribLocation(robotProgram, "aPos"), aNormal = gl.getAttribLocation(robotProgram, "aNormal");
+    meshes = meta.links.map((link) => {
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data, link.vertexOffset, link.vertices * 6), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 24, 0);
+      gl.enableVertexAttribArray(aNormal); gl.vertexAttribPointer(aNormal, 3, gl.FLOAT, false, 24, 12);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(data, link.indexOffset, link.indices), gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+      return {vao, count: link.indices, color: link.color};
+    });
+  };
+
+  const panelVao = gl.createVertexArray();
+  gl.bindVertexArray(panelVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-.5, -.5, .5, -.5, -.5, .5, .5, .5]), gl.STATIC_DRAW);
+  const aPanel = gl.getAttribLocation(panelProgram, "aPos");
+  gl.enableVertexAttribArray(aPanel); gl.vertexAttribPointer(aPanel, 2, gl.FLOAT, false, 0, 0);
+  gl.bindVertexArray(null);
+  const panelCanvas = document.createElement("canvas");
+  panelCanvas.width = 1024; panelCanvas.height = 256;
+  const panelTexture = gl.createTexture();
+  const refreshPanel = () => {
+    const c = panelCanvas.getContext("2d");
+    c.fillStyle = "#1c2028"; c.fillRect(0, 0, 1024, 256);
+    c.strokeStyle = "#78c8ff"; c.lineWidth = 6; c.strokeRect(3, 3, 1018, 250);
+    c.fillStyle = "#ffffff";
+    statusLines.slice(0, 4).forEach((line, i) => {
+      c.font = i === 0 ? "bold 58px system-ui, sans-serif" : "38px system-ui, sans-serif";
+      c.fillText(line, 32, i === 0 ? 72 : 88 + 50 * i, 960);
+    });
+    gl.bindTexture(gl.TEXTURE_2D, panelTexture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, panelCanvas);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    statusDirty = false;
+  };
+  // Fixed to the head, up and ahead, so it is readable wherever you look.
+  const panelLocal = new Float32Array([0.8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 1, 0, 0, 0.34, -1.25, 1]);
+  // The camera picture, fixed to the head 1.6 m ahead, about 45 deg wide, under the status panel.
+  const VIDEO_WIDTH = 1.3, VIDEO_DISTANCE = 1.6, VIDEO_STALE_MS = 1000;
+  const IMMERSIVE_DISTANCE = 4.0;   // far, so the flat picture needs little eye convergence
+  const immersive = () => view.mode === "immersive" && view.fx > 0 && view.fy > 0;
+  const videoLocal = () => {
+    if (!immersive()) {
+      return new Float32Array([VIDEO_WIDTH, 0, 0, 0, 0, VIDEO_WIDTH / videoAspect, 0, 0, 0, 0, 1, 0,
+                               0, -0.25, -VIDEO_DISTANCE, 1]);
+    }
+    // Pinhole camera: each pixel lands in the direction the camera saw it.
+    const d = IMMERSIVE_DISTANCE;
+    const w = d * view.width / view.fx, h = d * view.height / view.fy;
+    const x = d * (view.width / 2 - view.ppx) / view.fx, y = d * (view.ppy - view.height / 2) / view.fy;
+    return new Float32Array([w, 0, 0, 0, 0, h, 0, 0, 0, 0, 1, 0, x, y, -d, 1]);
+  };
+
+  const aimedVideo = (pose) => {
+    const a = cameraAim, p = pose.transform.position;
+    const fx = a.forward[0], fz = a.forward[1];            // straight ahead, horizontal
+    const basis = new Float32Array([-fz, 0, fx, 0, 0, 1, 0, 0, -fx, 0, -fz, 0, p.x, p.y, p.z, 1]);  // x right, y up, -z ahead
+    const cy = Math.cos(a.yaw), sy = Math.sin(a.yaw), cp = Math.cos(-a.pitch), sp = Math.sin(-a.pitch);
+    const yaw = new Float32Array([cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1]);
+    const pitch = new Float32Array([1, 0, 0, 0, 0, cp, sp, 0, 0, -sp, cp, 0, 0, 0, 0, 1]);
+    return mul(mul(basis, mul(yaw, pitch)), videoLocal());
+  };
+  const drawVideo = (pose) => {
+    const model = immersive() && cameraAim ? aimedVideo(pose) : mul(pose.transform.matrix, videoLocal());
+    gl.uniformMatrix4fv(panelU.uModel, false, model);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, videoTexture);
+    gl.uniform1i(panelU.uTex, 0);
+    gl.bindVertexArray(panelVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+
+  const draw = (pose, layer) => {
+    if (statusDirty) refreshPanel();
+    rtcUpload();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.clearColor(0.09, 0.10, 0.125, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    for (const xrView of pose.views) {
+      const v = layer.getViewport(xrView);
+      gl.viewport(v.x, v.y, v.width, v.height);
+      const viewProj = mul(xrView.projectionMatrix, xrView.transform.inverse.matrix);
+      const videoLive = videoTexture && performance.now() - videoT < VIDEO_STALE_MS;
+      gl.useProgram(panelProgram);
+      gl.uniformMatrix4fv(panelU.uViewProj, false, viewProj);
+      if (videoLive && immersive()) {
+        // Background: drawn first, writes no depth, so everything else lies on top.
+        gl.depthMask(false);
+        drawVideo(pose);
+        gl.depthMask(true);
+      }
+      // In immersive view the real arms are in the picture; the drawn robot comes back if the video stops.
+      if (!(videoLive && immersive()) && body && links && links.length === meshes.length * 7) {
+        gl.useProgram(robotProgram);
+        gl.uniformMatrix4fv(robotU.uViewProj, false, viewProj);
+        meshes.forEach((mesh, n) => {
+          gl.uniformMatrix4fv(robotU.uModel, false, mul(body, compose(links, n * 7)));
+          gl.uniform3fv(robotU.uColor, mesh.color);
+          gl.bindVertexArray(mesh.vao);
+          gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+        });
+      }
+      gl.useProgram(panelProgram);
+      gl.uniformMatrix4fv(panelU.uViewProj, false, viewProj);
+      if (videoLive && !immersive()) drawVideo(pose);
+      gl.uniformMatrix4fv(panelU.uModel, false, mul(pose.transform.matrix, panelLocal));
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, panelTexture);
+      gl.uniform1i(panelU.uTex, 0);
+      gl.bindVertexArray(panelVao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    gl.bindVertexArray(null);
+  };
+
+  // --- VR session ---------------------------------------------------------------
+  let session = null;
+  const mat = (m) => Array.from(m, (v) => +v.toFixed(5));
+  // WebXR hand joints in their standard order, for finger teleop.
+  const JOINTS = ["wrist", "thumb-metacarpal", "thumb-phalanx-proximal", "thumb-phalanx-distal", "thumb-tip", ...["index-finger", "middle-finger", "ring-finger", "pinky-finger"].flatMap((f) => ["metacarpal", "phalanx-proximal", "phalanx-intermediate", "phalanx-distal", "tip"].map((j) => f + "-" + j))];
+  const joints = (frame, hand, space) => {
+    const out = [];
+    for (const name of JOINTS) {
+      const p = joint(frame, hand, name, space);
+      if (!p) return null;
+      const v = p.transform.position;
+      out.push(+v.x.toFixed(4), +v.y.toFixed(4), +v.z.toFixed(4));
+    }
+    return out;
+  };
+  const joint = (frame, hand, name, space) => {
+    const j = hand.get(name);
+    return j ? frame.getJointPose(j, space) : null;
+  };
+  const startVR = async () => {
+    try {
+      await gl.makeXRCompatible();
+      session = await navigator.xr.requestSession("immersive-vr", {optionalFeatures: ["local-floor", "hand-tracking"]});
+    } catch (e) {
+      session = null;
+      message.textContent = "VR could not start: " + e;
+      send({k: "status", text: "VR could not start: " + e});
+      return;
+    }
+    ui.style.display = "none";
+    session.addEventListener("end", () => {
+      session = null;
+      ui.style.display = "flex";
+      send({k: "status", text: "VR session ended"});
+    });
+    session.updateRenderState({baseLayer: new XRWebGLLayer(session, gl)});
+    let space = null, spaceType = "";
+    for (const type of ["local-floor", "local"]) {
+      try { space = await session.requestReferenceSpace(type); spaceType = type; break; } catch (e) {}
+    }
+    if (!space) { send({k: "status", text: "VR error: no reference space"}); session.end(); return; }
+    send({k: "status", text: "VR session started (" + spaceType + ")"});
+    let last = -1e9, lastStatus = -1e9;
+    const current = session;
+    const loop = (t, frame) => {
+      current.requestAnimationFrame(loop);
+      try {
+        connect();
+        const pose = frame.getViewerPose(space);
+        // Tracking goes out before drawing, so a slow frame cannot delay the robot.
+        if (t - last >= 18) {
+          last = t;
+          const msg = {k: "pose"}, hands = [], problems = [];
+          if (pose) msg.head = mat(pose.transform.matrix);
+          for (const source of current.inputSources) {
+            if (!source.hand) continue;
+            // One hand failing must not stop the frame, or the head, from reaching the laptop.
+            try {
+              const wrist = joint(frame, source.hand, "wrist", space);
+              if (!wrist) continue;
+              msg[source.handedness] = mat(wrist.transform.matrix);
+              hands.push(source.handedness);
+              const a = joint(frame, source.hand, "thumb-tip", space);
+              const b = joint(frame, source.hand, "index-finger-tip", space);
+              if (a && b) {
+                const p = a.transform.position, q = b.transform.position;
+                msg[source.handedness + "Pinch"] = Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
+              }
+              const fingers = joints(frame, source.hand, space);
+              if (fingers) msg[source.handedness + "Joints"] = fingers;
+            } catch (e) { problems.push(source.handedness + " hand: " + e); }
+          }
+          send(msg);
+          if (t - lastStatus > 1000) {
+            lastStatus = t;
+            send({k: "status", text: "in VR (" + spaceType + "), robot parts " + meshes.length +
+                  ", hands: " + (hands.sort().join(" and ") || "none") +
+                  (problems.length ? ", errors: " + problems.join("; ") : "")});
+          }
+        }
+        if (pose) draw(pose, current.renderState.baseLayer);
+      } catch (e) { send({k: "status", text: "VR error: " + e}); }
+    };
+    current.requestAnimationFrame(loop);
+  };
+  enter.addEventListener("click", startVR);
+
+  (async () => {
+    try {
+      await loadRobot();
+      if (!navigator.xr || !(await navigator.xr.isSessionSupported("immersive-vr"))) {
+        message.textContent = "This browser cannot enter VR.";
+        send({k: "status", text: "VR not supported by this browser"});
+        return;
+      }
+      message.textContent = "Tap Enter VR and allow hand tracking.";
+      enter.disabled = false;
+    } catch (e) {
+      message.textContent = "Could not load: " + e;
+      send({k: "status", text: "page error: " + e});
+    }
+  })();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+# Python 3.12 (required by the merai SDK). Versions tested with teleop_tahiti.py.
+numpy==1.26.4
+vuer[all]==0.0.60
+params-proto==2.13.2
+logging-mp==0.2.5
+opencv-python-headless==4.11.0.86
+mujoco==4.0.1
+mink==1.4.0
+qpsolvers[daqp,quadprog]==4.13.0
+msgpack==1.2.4
+pyyaml==6.0.4
+websockets==16.1.1
+# Browser simulation (./tahiti.sh sim)
+viser==1.1.1
+trimesh==5.2.2
+fast-simplification==0.2.0
