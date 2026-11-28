@@ -41,9 +41,10 @@ def parse_args():
     parser.add_argument("--arms", choices=["both", "right", "left"], default="both")
     parser.add_argument("--video", choices=["webrtc", "jpeg"], default="webrtc",
                         help="webrtc (default): the headset takes the camera's H.264 stream straight from the robot "
-                             "(about 3 Mbit/s; accept https://<robot>:60001 once on the headset). Falls back to jpeg "
-                             "by itself if that fails. jpeg: the laptop forwards the camera's JPEGs (about 19 Mbit/s "
-                             "of Wi-Fi, which stalled the robot's joint data)")
+                             "(teleimager, capped at 3 Mbit/s in its config); this laptop only relays the handshake, so "
+                             "the headset needs no robot certificate. Falls back to jpeg by itself if that fails. "
+                             "jpeg: the laptop forwards the camera's JPEGs (about 19 Mbit/s of Wi-Fi, which stalled "
+                             "the robot's joint data)")
     parser.add_argument("--flip-joints", default="",
                         help="comma separated joints that turn the opposite way to the robot model: commands and "
                              "readings are mirrored for them (e.g. right_wrist_yaw_joint,left_wrist_yaw_joint, as "
@@ -296,8 +297,8 @@ def main() -> int:
     if use_video and args.video == "webrtc":
         if camera and camera.get("webrtc_port"):
             webrtc_url = f"https://{camera['host']}:{camera['webrtc_port']}/offer"
-            log(f"video: WebRTC (H.264) from the robot straight to the headset, {webrtc_url}. On the headset, "
-                f"open https://{camera['host']}:{camera['webrtc_port']}/ once and accept its certificate")
+            log(f"video: WebRTC (H.264) from the robot straight to the headset ({webrtc_url}; "
+                f"this laptop relays only the handshake)")
         else:
             log("video: the camera server offers no WebRTC stream: JPEG through the laptop")
     tv.set_view(args.display_mode if use_video else "ego", camera, webrtc_url)
