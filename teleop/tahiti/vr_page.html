@@ -49,7 +49,15 @@
     try {
       ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
-      ws.onopen = () => send({k: "status", text: session ? "reconnected in VR" : "page open, not in VR"});
+      ws.onopen = () => {
+        send({k: "status", text: session ? "reconnected in VR" : "page open, not in VR"});
+        // Which video codecs this browser can receive over WebRTC (e.g. whether H.265 is there).
+        try {
+          const caps = RTCRtpReceiver.getCapabilities("video").codecs
+            .map((c) => c.mimeType.replace("video/", "")).filter((m) => !/rtx|red|ulpfec|flexfec/i.test(m));
+          send({k: "status", text: "WebRTC decoders: " + [...new Set(caps)].join(", ")});
+        } catch (e) { send({k: "status", text: "WebRTC decoders: unknown (" + e + ")"}); }
+      };
       ws.onmessage = (event) => {
         if (event.data instanceof ArrayBuffer) { onVideo(event.data); return; }
         const data = JSON.parse(event.data);

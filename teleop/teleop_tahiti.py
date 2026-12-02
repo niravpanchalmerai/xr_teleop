@@ -5,7 +5,8 @@
     Vision Pro <--------- this laptop <--- head camera (merai Camera) <--- robot
 
 The walking policy keeps balance and owns the legs and gains. This program sends
-only arm position targets and never changes the robot's mode.
+arm and head position targets (and, with --pedals, walking velocity from the TFRP rudder
+pedals) and never changes the robot's mode.
 
 Keys: [r] start/stop following   [f] freeze   [q] arms home and quit
 """
@@ -93,11 +94,34 @@ def parse_args():
                         help="inspire backend: also run the Inspire Modbus TCP driver from this laptop")
     parser.add_argument("--left-hand-ip", default="192.168.123.210")
     parser.add_argument("--right-hand-ip", default="192.168.123.211")
+    parser.add_argument("--pedals", action="store_true",
+                        help="walk with the Thrustmaster TFRP rudder pedals: right toe brake forward, left toe "
+                             "brake backward, rudder (slide) turns. Only while the arms follow you and the video "
+                             "is live; anything else stops the robot")
+    parser.add_argument("--pedals-dir", default=None,
+                        help="the tfrp-pedal-drive folder (default $TFRP_PEDALS or "
+                             "~/Downloads/tfrp-pedal-drive-2026-11-23/tfrp-pedal-drive)")
+    parser.add_argument("--walk-max-vx", type=float, default=0.3, metavar="M_S",
+                        help="full toe brake = this speed, forward and backward (default 0.3, at most 0.6)")
+    parser.add_argument("--walk-max-yaw", type=float, default=0.3, metavar="RAD_S",
+                        help="full rudder = this turn rate (default 0.3, at most 0.7)")
+    parser.add_argument("--rudder-turn", choices=["left-foot-right", "left-foot-left"], default="left-foot-right",
+                        help="left-foot-right (default): left foot forward turns the robot right, right foot "
+                             "forward turns it left. left-foot-left: the other way (aircraft style)")
+    parser.add_argument("--walk-ramp", type=float, default=1.0, metavar="S",
+                        help="seconds from stand to full speed and back, on top of the robot's own ramp (default 1.0)")
     parser.add_argument("--interface", default=None, help="DDS network interface (default $MERAI_INTERFACE)")
     parser.add_argument("--domain-id", type=int, default=None, help="DDS domain (default $MERAI_DOMAIN_ID)")
     args = parser.parse_args()
     if not 0.0 < args.vel_scale <= 1.0:
         parser.error("--vel-scale must be in (0, 1]")
+    # The walking policy's operator limits (merai_policy.yaml: lin_vel_x -0.6..0.7, ang_vel_z +-0.7).
+    if not 0.0 < args.walk_max_vx <= 0.6:
+        parser.error("--walk-max-vx must be in (0, 0.6]")
+    if not 0.0 < args.walk_max_yaw <= 0.7:
+        parser.error("--walk-max-yaw must be in (0, 0.7]")
+    if args.walk_ramp < 0.0:
+        parser.error("--walk-ramp must be >= 0")
     args.interface = args.interface if args.interface is not None else os.environ.get("MERAI_INTERFACE", "")
     if args.domain_id is None:
         if not os.environ.get("MERAI_DOMAIN_ID"):
@@ -218,10 +242,15 @@ HEADSET_TITLES = {State.HOLD: "READY", State.ENGAGING: "STARTING", State.ENGAGED
                   State.FROZEN: "FROZEN", State.DISENGAGING: "ARMS GOING HOME"}
 
 
-def headset_lines(ctl, source, now: float, gestures: bool, gesture: dict) -> list[str]:
+def headset_lines(ctl, source, now: float, gestures: bool, gesture: dict, walker=None) -> list[str]:
     import textwrap
 
     lines = ["REAL ROBOT: " + HEADSET_TITLES.get(ctl.state, ctl.state.value.upper())]
+    if walker is not None and walker.sent != (0.0, 0.0):
+        vx, yaw = walker.sent
+        lines.append(f"WALKING {vx:+.2f} m/s  turn {yaw:+.2f}")
+    elif walker is not None and walker.pedal_status != "DRIVING":
+        lines += textwrap.wrap("Pedals: " + walker.pedal_status, 46)[:2]
     if ctl.state == State.HOLD:
         blocker = source.start_blocker(now)
         if getattr(ctl.sink, "paused", False):
@@ -324,6 +353,17 @@ def main() -> int:
     # The head rides along in every upper-body command the controller sends.
     # It follows your head while the arms follow your hands, and eases home otherwise
     # (including while the arms are walked home on exit).
+    walker = None
+    if args.pedals:
+        from teleop.tahiti.walk import PedalWalk
+
+        walker = PedalWalk(sink.robot, max_vx=args.walk_max_vx, max_yaw=args.walk_max_yaw,
+                           ramp_s=args.walk_ramp, pedal_dir=args.pedals_dir, log=log, turn=args.rudder_turn)
+
+    def stop_walking() -> None:
+        if walker is not None:
+            walker.stop()
+
     head = None if args.no_head else HeadFollower(cfg, swapped=args.head_axes == "swapped")
     if head is not None:
         send_arms = sink.robot.send_upper_body
@@ -542,6 +582,13 @@ def main() -> int:
             waiting.set()
             time.sleep(0.15)
         log("ready. Keys: [r] start/stop  [f] freeze  [q] arms home and quit")
+        if walker is not None:
+            walker.start()
+            turn = ("left foot forward turns right" if args.rudder_turn == "left-foot-right"
+                    else "left foot forward turns left")
+            log(f"pedals: right toe brake forward, left backward (full = {args.walk_max_vx} m/s), rudder: {turn} "
+                f"(full = {args.walk_max_yaw} rad/s), ramp {args.walk_ramp} s. Walks only while the arms follow you "
+                f"and the video is live")
         if gestures:
             log("hands-free: follows as soon as both hands are tracked; hands out of view sends the arms home")
 
@@ -600,6 +647,17 @@ def main() -> int:
             if feed is not None:
                 feed.poll()
             info = ctl.tick(now, source.read(now))
+            if walker is not None:
+                if ctl.state != State.ENGAGED:
+                    walker.allow(False, "arms not following")
+                elif getattr(sink, "paused", False):
+                    walker.allow(False, "not in WALK_TELEOP")
+                elif feed is not None and feed.age() > VIDEO_LOST_S:
+                    walker.allow(False, "video lost")
+                elif not source.in_vr(now):
+                    walker.allow(False, "headset not in VR")
+                else:
+                    walker.allow(True)
             if wrist_log is not None and ctl.state == State.ENGAGED:
                 # t, per side: commanded and measured roll/pitch/yaw, then leash hits and drift freeze.
                 row = [f"{now:.3f}"]
@@ -658,7 +716,7 @@ def main() -> int:
                     kinematics.update(q)
                     tv.publish(*kinematics.poses())
                 if tick % 15 == 0:
-                    panel = headset_lines(ctl, source, now, gestures, gesture)
+                    panel = headset_lines(ctl, source, now, gestures, gesture, walker)
                     if panel != last_panel:
                         last_panel = panel
                         log("headset shows: " + " | ".join(panel))
@@ -694,19 +752,22 @@ def main() -> int:
                     if info.q_meas is not None:
                         got = head.measured(info.q_meas)
                         look += f" meas {got[HEAD_YAW]:+.2f}/{got[HEAD_PITCH]:+.2f}"
-                log(f"{info.state.value:11s} hands {'ok' if info.pico_ok else '--'}  video age {video}{grip}{look}{rolls}")
+                walking = "" if walker is None else "  " + walker.report()
+                log(f"{info.state.value:11s} hands {'ok' if info.pico_ok else '--'}  video age {video}{walking}{grip}{look}{rolls}")
             next_t += ctl.dt
             delay = next_t - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
             elif delay < -0.1:
                 next_t = time.perf_counter()
+        stop_walking()
         if ctl.started and not ctl.done:
             run_shutdown(ctl)
             drain_notes(ctl)
     except KeyboardInterrupt:
         log("interrupted: sending the arms home")
         try:
+            stop_walking()
             if ctl.started:
                 run_shutdown(ctl)
         except (KeyboardInterrupt, Abort, SinkAbort) as e:
@@ -716,6 +777,10 @@ def main() -> int:
         exit_code = 1
     finally:
         keyboard.stop()
+        try:
+            stop_walking()
+        except Exception as e:
+            log(f"could not stop walking cleanly: {e}")
         try:
             sink.end()
         except Exception as e:
