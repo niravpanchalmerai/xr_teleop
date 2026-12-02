@@ -41,7 +41,9 @@
   // pitch (+down)}, or null before calibration. Immersive video is drawn in that direction, so
   // you see the robot's head follow yours (and the picture's edge past its limits).
   let cameraAim = null;
-  const send = (m) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+  // Voice chat (Gemini Live): [{who: "person"|"robot"|"note", text}], shown under the camera picture.
+  let subtitle = [], subtitleDirty = true;
+  const send =(m) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
   const connect = () => {
     const now = performance.now();
     if ((ws && ws.readyState <= 1) || now - lastConnect < 1000) return;
@@ -66,6 +68,7 @@
         if (data.status) { statusLines = data.status; statusDirty = true; }
         if (data.view) view = data.view;
         if ("camera" in data) cameraAim = data.camera;
+        if ("subtitle" in data) { subtitle = Array.isArray(data.subtitle) ? data.subtitle : []; subtitleDirty = true; }
       };
     } catch (e) { /* retried below */ }
   };
@@ -185,6 +188,25 @@
     const last = Math.max(videoT, rtc.frameT);
     if (last > 0) send({k: "video", age: Math.max(0, performance.now() - last) / 1000});   // nothing before a first picture
   }, 200);
+  // Gemini sees the robot's head camera: once a second, the newest WebRTC frame goes to the laptop
+  // as a binary JPEG (about 40 kB). Only when the laptop asks (view.vision); on the JPEG path the
+  // laptop has the frames already.
+  const visionCanvas = document.createElement("canvas");
+  let visionBusy = false;
+  setInterval(() => {
+    const v = rtc.video;
+    if (!view.vision || visionBusy || rtc.failed || !v || !v.videoWidth || rtc.frameT < 0 ||
+        performance.now() - rtc.frameT > 1000 || !ws || ws.readyState !== 1 || ws.bufferedAmount > 256 * 1024) return;
+    const w = Math.min(640, v.videoWidth), h = Math.round(w * v.videoHeight / v.videoWidth);
+    if (visionCanvas.width !== w || visionCanvas.height !== h) { visionCanvas.width = w; visionCanvas.height = h; }
+    try { visionCanvas.getContext("2d").drawImage(v, 0, 0, w, h); } catch (e) { return; }
+    visionBusy = true;
+    visionCanvas.toBlob((blob) => {
+      if (!blob || !ws || ws.readyState !== 1) { visionBusy = false; return; }
+      blob.arrayBuffer().then((buffer) => { if (ws && ws.readyState === 1) ws.send(buffer); })
+        .catch(() => {}).finally(() => { visionBusy = false; });
+    }, "image/jpeg", 0.7);
+  }, 1000);
   connect();
   setInterval(connect, 1000);
 
@@ -285,8 +307,76 @@
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     statusDirty = false;
   };
+  // Voice chat subtitles: the newest two lines of what the person said (grey) and of the robot's
+  // reply (white), bottom-aligned on a transparent canvas, with a dark box behind the text only.
+  const SUB_W = 1024, SUB_H = 256, SUB_PAD = 22, SUB_LINE = 50;
+  const subtitleCanvas = document.createElement("canvas");
+  subtitleCanvas.width = SUB_W; subtitleCanvas.height = SUB_H;
+  const subtitleTexture = gl.createTexture();
+  const SUB_LABEL_W = 150;   // "Person" / "Robot" in a column on the left, so a cut line keeps its label
+  const SUB_STYLE = {person: ["italic 38px system-ui, sans-serif", "#c3ccd9", "Person"],
+                     robot: ["600 40px system-ui, sans-serif", "#ffffff", "Robot"],
+                     note: ["34px system-ui, sans-serif", "#ffc861", ""]};
+  const wrap = (c, text, width) => {
+    const out = [];
+    let line = "";
+    for (const word of text.split(/\s+/).filter(Boolean)) {
+      const next = line ? line + " " + word : word;
+      if (line && c.measureText(next).width > width) { out.push(line); line = word; } else line = next;
+    }
+    if (line) out.push(line);
+    return out;
+  };
+  const refreshSubtitle = () => {
+    const c = subtitleCanvas.getContext("2d");
+    c.clearRect(0, 0, SUB_W, SUB_H);
+    // Four rows: a note takes one, the reply up to two (its newest words), the person the rest.
+    const entries = subtitle.map((e) => ({who: e.who in SUB_STYLE ? e.who : "note", text: String(e.text || "")}));
+    const wrapped = entries.map((e) => {
+      c.font = SUB_STYLE[e.who][0];
+      const labelled = e.who !== "note";
+      return wrap(c, e.text, SUB_W - 2 * SUB_PAD - (labelled ? SUB_LABEL_W : 0));
+    });
+    let free = 4;
+    const budget = entries.map(() => 0);
+    for (const who of ["note", "robot", "person"]) {
+      entries.forEach((e, i) => {
+        if (e.who !== who) return;
+        budget[i] = Math.min(wrapped[i].length, who === "note" ? 1 : who === "robot" ? Math.min(2, free) : free);
+        free -= budget[i];
+      });
+    }
+    const rows = [];
+    entries.forEach((e, i) => {
+      const lines = e.who === "note" ? wrapped[i].slice(0, budget[i]) : wrapped[i].slice(wrapped[i].length - budget[i]);
+      lines.forEach((line, j) => rows.push({line, style: SUB_STYLE[e.who], label: j === 0 ? SUB_STYLE[e.who][2] : "",
+                                            indent: e.who === "note" ? 0 : SUB_LABEL_W}));
+    });
+    if (rows.length) {
+      const top = SUB_H - rows.length * SUB_LINE - 2 * SUB_PAD + 10;
+      c.fillStyle = "rgba(10, 12, 16, 0.72)";
+      c.fillRect(0, top, SUB_W, SUB_H - top);
+      rows.forEach((row, i) => {
+        const y = top + SUB_PAD + 30 + i * SUB_LINE;
+        if (row.label) {
+          c.font = "600 26px system-ui, sans-serif"; c.fillStyle = row.label === "Robot" ? "#78c8ff" : "#9aa2b1";
+          c.fillText(row.label.toUpperCase(), SUB_PAD, y - 4, SUB_LABEL_W - 16);
+        }
+        c.font = row.style[0]; c.fillStyle = row.style[1];
+        c.fillText(row.line, SUB_PAD + row.indent, y, SUB_W - 2 * SUB_PAD - row.indent);
+      });
+    }
+    gl.bindTexture(gl.TEXTURE_2D, subtitleTexture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, subtitleCanvas);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    subtitleDirty = false;
+  };
   // Fixed to the head, up and ahead, so it is readable wherever you look.
-  const panelLocal = new Float32Array([0.8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 1, 0, 0, 0.34, -1.25, 1]);
+  const panelLocal =new Float32Array([0.8, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 1, 0, 0, 0.34, -1.25, 1]);
   // The camera picture, fixed to the head 1.6 m ahead, about 45 deg wide, under the status panel.
   const VIDEO_WIDTH = 1.3, VIDEO_DISTANCE = 1.6, VIDEO_STALE_MS = 1000;
   const IMMERSIVE_DISTANCE = 4.0;   // far, so the flat picture needs little eye convergence
@@ -303,6 +393,17 @@
     return new Float32Array([w, 0, 0, 0, 0, h, 0, 0, 0, 0, 1, 0, x, y, -d, 1]);
   };
 
+  // Subtitles: over the bottom of the video screen (ego, like film subtitles), else fixed to the
+  // head low in view (the immersive picture is out in the world and may be off to one side).
+  const subtitleLocal = (videoLive) => {
+    if (videoLive && !immersive()) {
+      const w = 0.85 * VIDEO_WIDTH, h = w * SUB_H / SUB_W;
+      const bottom = -0.25 - VIDEO_WIDTH / videoAspect / 2;
+      return new Float32Array([w, 0, 0, 0, 0, h, 0, 0, 0, 0, 1, 0, 0, bottom + 0.02 + h / 2, -VIDEO_DISTANCE + 0.01, 1]);
+    }
+    const w = 0.8, h = w * SUB_H / SUB_W;
+    return new Float32Array([w, 0, 0, 0, 0, h, 0, 0, 0, 0, 1, 0, 0, -0.30, -1.25, 1]);
+  };
   const aimedVideo = (pose) => {
     const a = cameraAim, p = pose.transform.position;
     const fx = a.forward[0], fz = a.forward[1];            // straight ahead, horizontal
@@ -324,6 +425,7 @@
 
   const draw = (pose, layer) => {
     if (statusDirty) refreshPanel();
+    if (subtitleDirty) refreshSubtitle();
     rtcUpload();
     gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
     gl.enable(gl.DEPTH_TEST);
@@ -363,6 +465,17 @@
       gl.uniform1i(panelU.uTex, 0);
       gl.bindVertexArray(panelVao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      if (subtitle.length) {
+        // Last, see-through (the canvas is transparent above the text), on top of the picture.
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.uniformMatrix4fv(panelU.uModel, false, mul(pose.transform.matrix, subtitleLocal(videoLive)));
+        gl.bindTexture(gl.TEXTURE_2D, subtitleTexture);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+      }
     }
     gl.bindVertexArray(null);
   };

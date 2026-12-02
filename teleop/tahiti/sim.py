@@ -69,6 +69,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "both hands are tracked")
     parser.add_argument("--no-fingers", action="store_true",
                         help="Vision Pro: leave the Inspire hands open instead of following your fingers")
+    parser.add_argument("--gemini", action="store_true",
+                        help="voice chat with Gemini Live through this laptop's mic and speakers (use "
+                             "headphones), subtitles in the headset. Needs GEMINI_API_KEY")
     parser.add_argument("--host", default="127.0.0.1",
                         help="web UI address (default: this laptop only)")
     parser.add_argument("--port", type=int, default=8080, help="web UI port")
@@ -508,6 +511,12 @@ def run(args, stop: threading.Event | None = None, on_ready=None) -> int:
                            mapping=args.map, left_wrist=not args.hold_left_wrist)
     if args.input == "browser":
         source = BrowserSource(arms, ctl.dt)
+    voice = None
+    if args.gemini:
+        from .voice_chat import VoiceChat
+
+        voice = VoiceChat(tv, audio="local", frame_source=None, monitor=False,
+                          log=lambda text: print(f"[sim] {text}", flush=True))
 
     viewer = Viewer(cfg, ik_model, kinematics, visuals, source, arms, not args.hold_left_wrist,
                     args.input, args.host, args.port)
@@ -613,6 +622,8 @@ def run(args, stop: threading.Event | None = None, on_ready=None) -> int:
         pass
     finally:
         viewer.close()
+        if voice is not None:
+            voice.close()
         if tv is not None:
             tv.close()
         if static_dir is not None:

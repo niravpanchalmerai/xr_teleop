@@ -184,6 +184,9 @@ class TahitiVuer(TeleVuer):
     async def _xr_sender(self, ws) -> None:
         """Subclasses stream data to the page here."""
 
+    def _on_xr_binary(self, data: bytes) -> None:
+        """Binary messages from the page (subclasses: camera frames for the voice chat)."""
+
     async def _xr_socket(self, request, ws) -> None:
         self._count_socket(1)
         with self.xr_sockets.get_lock():
@@ -191,6 +194,9 @@ class TahitiVuer(TeleVuer):
         sender = asyncio.create_task(self._xr_sender(ws))
         try:
             async for message in ws:
+                if message.type == WSMsgType.BINARY:
+                    self._on_xr_binary(message.data)
+                    continue
                 if message.type != WSMsgType.TEXT:
                     continue
                 try:

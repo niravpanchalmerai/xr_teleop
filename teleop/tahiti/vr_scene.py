@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from multiprocessing import Array, Value
 from pathlib import Path
 
@@ -37,6 +38,8 @@ VIEW_MAX_BYTES = 512
 OFFER_PATH = "/tahiti-camera-offer"   # WebRTC handshake, passed on to the robot's camera server
 VIDEO_MAX_BYTES = 1 << 20      # one JPEG frame
 VIDEO_JPEG_QUALITY = 75
+SUBTITLE_MAX_BYTES = 4096      # voice chat subtitles, UTF-8 JSON
+VISION_MAX_BYTES = 256 << 10   # one camera JPEG from the headset page, for Gemini
 
 
 def _pack_meshes(visuals: dict, names: list[str]) -> tuple[bytes, dict]:
@@ -72,6 +75,13 @@ class VRRobot(TahitiVuer):
         self._video = Array("B", VIDEO_MAX_BYTES, lock=True)
         self._video_len = Value("i", 0)
         self._video_seq = Value("Q", 0)
+        self._video_t = Value("d", 0.0)        # monotonic time of the newest laptop JPEG
+        self._vision = Array("B", VISION_MAX_BYTES, lock=True)
+        self._vision_len = Value("i", 0)
+        self._vision_t = Value("d", 0.0)       # monotonic time of the newest headset frame
+        self._subtitle = Array("c", SUBTITLE_MAX_BYTES)
+        self._subtitle_seq = Value("Q", 0)
+        self._last_subtitle: list = []
         self._status_seq = Value("Q", 0)
         self._view = Array("c", VIEW_MAX_BYTES)
         self._aim = Array("d", 5)        # valid, forward x, forward z, yaw, pitch
@@ -142,17 +152,22 @@ class VRRobot(TahitiVuer):
         with self._video.get_lock():
             self._video[:len(data)] = data
             self._video_len.value = len(data)
+            self._video_t.value = time.monotonic()
         with self._video_seq.get_lock():
             self._video_seq.value += 1
 
-    def set_view(self, mode: str, camera: dict | None = None, webrtc: str | None = None) -> None:
+    def set_view(self, mode: str, camera: dict | None = None, webrtc: str | None = None,
+                 vision: bool = False) -> None:
         """How the page shows the camera. "immersive" fills the view at the camera's field of
         view and needs camera = {width, height, fx, fy, ppx, ppy} in pixels; else a screen.
         webrtc: the camera server's /offer URL. The page sends its WebRTC offer to this server
         (OFFER_PATH), which passes it on, so the headset never has to trust the robot's own
         certificate (Safari refused it: "Load failed", 2026-11-28). The video itself still goes
-        robot -> headset directly; WebRTC encrypts it without any web certificate."""
+        robot -> headset directly; WebRTC encrypts it without any web certificate.
+        vision: the page sends a WebRTC frame about once a second (latest_vision_jpeg), for Gemini."""
         view = {"mode": mode}
+        if vision:
+            view["vision"] = True
         if webrtc:
             view["webrtc"] = OFFER_PATH
             view["webrtc_upstream"] = webrtc
@@ -188,7 +203,46 @@ class VRRobot(TahitiVuer):
         with self._status_seq.get_lock():
             self._status_seq.value += 1
 
+    def set_subtitle(self, lines: list[dict]) -> None:
+        """Voice chat lines under the camera picture: [{"who": "person"|"robot"|"note", "text": ...}]."""
+        if lines == self._last_subtitle:
+            return
+        self._last_subtitle = list(lines)
+        lines = [dict(line) for line in lines]
+        while True:
+            encoded = json.dumps(lines, ensure_ascii=False).encode()
+            if len(encoded) < SUBTITLE_MAX_BYTES or not lines:
+                break
+            longest = max(lines, key=lambda line: len(line["text"]))   # trim the oldest words
+            longest["text"] = "\u2026" + longest["text"][len(longest["text"]) // 4:]
+        with self._subtitle.get_lock():
+            self._subtitle.value = encoded
+        with self._subtitle_seq.get_lock():
+            self._subtitle_seq.value += 1
+
+    def latest_vision_jpeg(self, max_age: float = 2.0) -> bytes | None:
+        """The newest camera frame as JPEG, at most max_age s old: the headset's WebRTC frame
+        (set_view(vision=True)) or, on the JPEG path, the laptop's own. None if neither is fresh."""
+        now = time.monotonic()
+        for data, length, stamp in ((self._vision, self._vision_len, self._vision_t),
+                                    (self._video, self._video_len, self._video_t)):
+            if now - stamp.value <= max_age:
+                with data.get_lock():
+                    frame = bytes(data[:length.value])
+                if frame:
+                    return frame
+        return None
+
     # --- runs in the Vuer server process ------------------------------------------
+    def _on_xr_binary(self, data: bytes) -> None:
+        """A camera frame (JPEG) the page grabbed from its WebRTC video, for Gemini."""
+        if not data or len(data) > VISION_MAX_BYTES or data[:2] != b"\xff\xd8":
+            return
+        with self._vision.get_lock():
+            self._vision[:len(data)] = data
+            self._vision_len.value = len(data)
+            self._vision_t.value = time.monotonic()
+
     def _page_html(self, vuer) -> str:
         return PAGE_PATH.read_text()
 
@@ -226,7 +280,7 @@ class VRRobot(TahitiVuer):
         vuer._add_route(OFFER_PATH, camera_offer, method="POST")
 
     async def _xr_sender(self, ws) -> None:
-        scene_seq = status_seq = video_seq = None
+        scene_seq = status_seq = video_seq = subtitle_seq = None
         sent_view = aim_seq = None
         while not ws.closed:
             if self._video_seq.value != video_seq:
@@ -248,6 +302,14 @@ class VRRobot(TahitiVuer):
                 status_seq = self._status_seq.value
                 with self._status.get_lock():
                     message["status"] = self._status.value.decode("ascii", "replace").split("\n")
+            if self._subtitle_seq.value != subtitle_seq:
+                subtitle_seq = self._subtitle_seq.value
+                with self._subtitle.get_lock():
+                    raw = self._subtitle.value
+                try:
+                    message["subtitle"] = json.loads(raw.decode("utf-8", "replace")) if raw else []
+                except ValueError:
+                    message["subtitle"] = []
             with self._view.get_lock():
                 view = self._view.value
             if self._aim_seq.value != aim_seq:

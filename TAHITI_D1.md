@@ -152,3 +152,55 @@ The Vision Pro sends 25 joints per hand. `teleop/tahiti/fingers.py` turns them i
 - **Keys:** they still work. `--keys-only` turns the automatic start off.
 - **In VR** (pass-through mode): the robot is drawn from its measured joints.
   `--no-robot-view` turns it off.
+
+## Voice chat (Gemini Live), `--gemini`
+
+People near the robot talk to it, and Gemini answers through the robot's speaker. In the headset,
+both sides appear as subtitles under the camera picture. This laptop's speakers play what the person
+says (the robot's mic). Gemini also sees the head camera, about one frame a second, so it can answer
+"what do you see?".
+
+```bash
+export GEMINI_API_KEY=...                 # https://aistudio.google.com/apikey
+./tahiti.sh --domain-id 34 --map direct --gemini
+```
+
+- **Starts on its own** with teleop, with nothing to press. It never moves the robot. If it fails
+  (no key, no network, the robot's audio off), the problem shows as a yellow "Voice chat: …" line in
+  the headset and teleop carries on.
+- **Robot side:** it needs `merai_audio` running, with the mic and speaker on
+  (`python3 tools/services.py` in merai_sdk2 shows the status).
+- **Talking over the robot works.** The robot's mic is echo-cancelled against its own speaker, so
+  Gemini does not hear itself and stops when someone interrupts.
+- **Where the subtitles are:**
+  - `ego`: over the bottom of the video screen.
+  - immersive: fixed low in your view.
+  - They show the newest two lines from each side and clear 6 s after the last word.
+- **How Gemini sees:** with WebRTC video, the headset sends one frame a second to the laptop, so
+  the robot's Wi-Fi carries nothing extra. With JPEG video the laptop uses its own frames.
+- **Runs in its own process.** Network or audio trouble cannot slow the arm loop. If it crashes it
+  restarts after 5 s. Log: `~/.cache/xr_teleoperate/voice-chat.log`.
+- **Sessions:**
+  - Sessions are long: context compression keeps them going past Gemini's 2-minute limit for
+    audio and video.
+  - When the server closes a session, it resumes on its own.
+
+| Flag | Effect |
+|---|---|
+| `--gemini-model` | Gemini Live model (default `gemini-3.8-live`, or `$GEMINI_LIVE_MODEL`) |
+| `--gemini-voice` | voice name (default `Puck`; e.g. `Charon`, `Kore`, `Fenrir`, `Aoede`) |
+| `--gemini-prompt` | the robot's persona, replacing the built-in one |
+| `--gemini-no-vision` | Gemini does not see the camera |
+| `--gemini-no-monitor` | nothing on this laptop's speakers |
+
+Test without teleop (prints the conversation; Ctrl-C stops):
+
+```bash
+P=".venv-tahiti/bin/python teleop/tahiti/voice_chat.py"
+env -u PYTHONPATH $P --audio local --no-vision        # laptop mic + speakers, no robot (use headphones)
+MERAI_DOMAIN_ID=34 MERAI_INTERFACE=wlp130s0f0 env -u PYTHONPATH $P   # the robot's mic + speaker + camera
+./tahiti.sh sim --input avp --gemini                  # subtitles in the Vision Pro, laptop audio
+```
+
+When run alone, `voice_chat.py` reads the camera through `merai_manip.Camera`, which receives the
+full-rate JPEG stream. That is fine for a test, but teleop's way is lighter on the robot's Wi-Fi.

@@ -110,6 +110,17 @@ def parse_args():
                              "forward turns it left. left-foot-left: the other way (aircraft style)")
     parser.add_argument("--walk-ramp", type=float, default=1.0, metavar="S",
                         help="seconds from stand to full speed and back, on top of the robot's own ramp (default 1.0)")
+    parser.add_argument("--gemini", action="store_true",
+                        help="voice chat: people talk to the robot (its mic) and Gemini Live answers through its "
+                             "speaker; both sides as subtitles in the headset; the person's voice on this laptop's "
+                             "speakers. Needs GEMINI_API_KEY and merai_audio on the robot")
+    parser.add_argument("--gemini-model", default=None, help="Gemini Live model (default: see voice_chat.py)")
+    parser.add_argument("--gemini-voice", default=None, help="Gemini voice name (default Puck)")
+    parser.add_argument("--gemini-prompt", default=None, help="the robot's persona (system instruction)")
+    parser.add_argument("--gemini-no-vision", action="store_true",
+                        help="Gemini does not see the head camera (default: about one frame a second)")
+    parser.add_argument("--gemini-no-monitor", action="store_true",
+                        help="do not play the robot's mic on this laptop's speakers")
     parser.add_argument("--interface", default=None, help="DDS network interface (default $MERAI_INTERFACE)")
     parser.add_argument("--domain-id", type=int, default=None, help="DDS domain (default $MERAI_DOMAIN_ID)")
     args = parser.parse_args()
@@ -330,7 +341,8 @@ def main() -> int:
                 f"this laptop relays only the handshake)")
         else:
             log("video: the camera server offers no WebRTC stream: JPEG through the laptop")
-    tv.set_view(args.display_mode if use_video else "ego", camera, webrtc_url)
+    gemini_vision = args.gemini and use_video and not args.gemini_no_vision
+    tv.set_view(args.display_mode if use_video else "ego", camera, webrtc_url, vision=gemini_vision)
     retarget = cfg.section("retarget")
     source = AVPSource(tv, arms, mapping=args.map, glitch_pos=float(retarget["glitch_pos_jump"]),
                        glitch_rot=float(retarget["glitch_rot_jump"]), finger_teleop=not args.no_hands)
@@ -345,6 +357,15 @@ def main() -> int:
         except TimeoutError as e:
             log(f"Inspire hands not driven: {e}")
     feed = HeadsetVideo(tv, image_shape, "webrtc" if webrtc_url else "jpeg", log=log) if use_video else None
+    voice = None
+    if args.gemini:
+        # Its own process: the network and audio never touch this loop. Starts now, hands-free.
+        from teleop.tahiti.voice_chat import VoiceChat
+
+        voice = VoiceChat(tv, audio="robot", interface=args.interface, domain_id=args.domain_id,
+                          model=args.gemini_model, voice=args.gemini_voice, prompt=args.gemini_prompt,
+                          frame_source=tv.latest_vision_jpeg if gemini_vision else None,
+                          monitor=not args.gemini_no_monitor, log=log)
     sink = UpperBodySink(cfg, interface=args.interface, domain_id=args.domain_id,
                          low_rate=True, wait_walk=True)
     ctl = build_controller(cfg, ik_model, sink, arms=arms, vel_scale=args.vel_scale,
@@ -789,6 +810,8 @@ def main() -> int:
             feed.stop()
         if hands is not None:
             hands.close()
+        if voice is not None:
+            voice.close()
         tv.close()
     log("stopped")
     return exit_code

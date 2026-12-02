@@ -14,3 +14,6 @@ websockets==16.1.1
 viser==1.1.1
 trimesh==5.2.2
 fast-simplification==0.2.0
+# Voice chat (--gemini): Gemini Live, and the laptop speakers (PortAudio)
+google-genai==3.6.1
+sounddevice==0.5.6
