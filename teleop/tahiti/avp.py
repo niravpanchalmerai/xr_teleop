@@ -272,8 +272,9 @@ class AVPSource(Source):
                        a=toggle, x=toggle, b=freeze, y=freeze)
 
 
-# The D436 colour stream on tahiti-d1-004, for when the camera server gives no intrinsics.
-DEFAULT_CAMERA = {"width": 640, "height": 480, "fx": 386.9, "fy": 386.6, "ppx": 320.1, "ppy": 247.3}
+# The D436 colour stream on tahiti-d1-004, for when the camera server gives no intrinsics:
+# s/n 408122072338, on the Jetson since 2026-12-02 (merai_sdk2 jetson/config/teleimager_server.yaml).
+DEFAULT_CAMERA = {"width": 640, "height": 480, "fx": 387.82, "fy": 387.35, "ppx": 318.89, "ppy": 239.39}
 
 
 def camera_info() -> dict:

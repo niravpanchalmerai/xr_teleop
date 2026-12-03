@@ -70,8 +70,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--no-fingers", action="store_true",
                         help="Vision Pro: leave the Inspire hands open instead of following your fingers")
     parser.add_argument("--gemini", action="store_true",
-                        help="voice chat with Gemini Live through this laptop's mic and speakers (use "
-                             "headphones), subtitles in the headset. Needs GEMINI_API_KEY")
+                        help="Gemini Live hears this laptop's mic and suggests replies, as subtitles in the "
+                             "headset. Needs GEMINI_API_KEY")
+    parser.add_argument("--voice-convert", default=None, metavar="VOICE",
+                        help="your mic, converted live to VOICE (voice_clone preset or WAV), on this laptop's "
+                             "headphones: what the robot would say. Needs voice_clone and a CUDA GPU")
     parser.add_argument("--host", default="127.0.0.1",
                         help="web UI address (default: this laptop only)")
     parser.add_argument("--port", type=int, default=8080, help="web UI port")
@@ -511,12 +514,18 @@ def run(args, stop: threading.Event | None = None, on_ready=None) -> int:
                            mapping=args.map, left_wrist=not args.hold_left_wrist)
     if args.input == "browser":
         source = BrowserSource(arms, ctl.dt)
-    voice = None
-    if args.gemini:
-        from .voice_chat import VoiceChat
+    voice = converter = None
+    if args.gemini or args.voice_convert:
+        from .voice_chat import Subtitles, VoiceChat
 
-        voice = VoiceChat(tv, audio="local", frame_source=None, monitor=False,
-                          log=lambda text: print(f"[sim] {text}", flush=True))
+        subtitles = Subtitles(tv)
+        sim_log = lambda text: print(f"[sim] {text}", flush=True)  # noqa: E731
+        if args.gemini:
+            voice = VoiceChat(subtitles, audio="local", frame_source=None, monitor=False, log=sim_log)
+        if args.voice_convert:
+            from .voice_convert import VoiceConvert
+
+            converter = VoiceConvert(subtitles, voice=args.voice_convert, out="local", log=sim_log)
 
     viewer = Viewer(cfg, ik_model, kinematics, visuals, source, arms, not args.hold_left_wrist,
                     args.input, args.host, args.port)
@@ -624,6 +633,8 @@ def run(args, stop: threading.Event | None = None, on_ready=None) -> int:
         viewer.close()
         if voice is not None:
             voice.close()
+        if converter is not None:
+            converter.close()
         if tv is not None:
             tv.close()
         if static_dir is not None:

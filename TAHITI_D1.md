@@ -59,7 +59,7 @@ The simulator takes the same `--arms`, `--vel-scale`, `--map`, `--waist` and `--
 
 ## Run
 
-Put the Vision Pro and laptop on the robot's network. The head camera (teleimager, `MERAI_CAMERA_HOST`, default 192.168.0.50) is on at boot. If it is off, teleop switches it on at start; by hand: `python3 tools/services.py camera on` (or `camera restart`) in merai_sdk2 on the laptop.
+Put the Vision Pro and laptop on the robot's network. The head camera (teleimager, `MERAI_CAMERA_HOST`, default 192.168.0.51: the robot's Jetson, since 2026-12-02; it was on meraid4 at .50) is on at boot. If it is off, teleop switches it on at start; by hand: `python3 tools/services.py camera on` (or `camera restart`) in merai_sdk2 on the laptop.
 
 ```bash
 export MERAI_DOMAIN_ID=33 MERAI_INTERFACE=wlp130s0f0
@@ -86,7 +86,7 @@ export MERAI_DOMAIN_ID=33 MERAI_INTERFACE=wlp130s0f0
 | `--head-axes` | `normal` | `normal`: `head_yaw_joint` turns the head, `head_pitch_joint` nods it. `swapped`: for a robot whose config has them the other way (d1-004 had it on 2026-11-25). `teleop/tahiti/check_head.py` prints which one the robot needs |
 | `--no-head` | off | Keeps the robot's head still. By default it follows your head (yaw and pitch) while the arms follow your hands, and eases home otherwise |
 | `--display-mode` | `immersive` | `immersive`: the head camera fills your view at its true field of view (79° x 64°), as if looking out of the robot's head. Once tracking starts, each frame is drawn where the robot's head points (measured), so you see it follow you and the picture's edge past its limits. The drawn robot is hidden while video is live. `ego`: the camera on a screen ahead, with the drawn robot. `pass-through`: no camera |
-| `--video` | `webrtc` | `webrtc`: the headset takes the head camera's H.264 stream straight from the robot (teleimager, port 60001). The laptop only relays the WebRTC handshake, so the headset needs no robot certificate. Cap it in the robot's `~/.config/teleimager/teleimager_server.yaml`, `webrtc: bitrate: max: 3000000` (default 12 Mbit/s; it ran at 5 Mbit/s), then `tools/services.py camera restart`. Falls back to `jpeg` by itself if WebRTC gives no picture in 8 s. `jpeg`: the laptop pulls and forwards JPEGs (about 19 Mbit/s of Wi-Fi, which stalled the robot's joint data) |
+| `--video` | `webrtc` | `webrtc`: the headset takes the head camera's H.264 stream straight from the robot (teleimager, port 60001). The laptop only relays the WebRTC handshake, so the headset needs no robot certificate. It is capped at 3 Mbit/s in the Jetson's `/opt/merai/config/teleimager_server.yaml` (`webrtc: bitrate: max`; teleimager's default is 12 Mbit/s), applied with `tools/services.py camera restart`. Falls back to `jpeg` by itself if WebRTC gives no picture in 8 s. `jpeg`: the laptop pulls and forwards JPEGs (about 19 Mbit/s of Wi-Fi, which stalled the robot's joint data) |
 | `--pedals` | off | Walks the robot with the Thrustmaster TFRP rudder pedals (needs `evdev` in `.venv-tahiti` and the pedals' udev rule; plug them in with your feet off). Right toe brake: forward. Left toe brake: backward. Both: stand. Rudder, left foot forward: turn right; right foot forward: turn left (`--rudder-turn left-foot-left` swaps it; ignored while a toe brake is pressed, so turns are in place). Walks only while the arms follow you, the robot is in WALK_TELEOP, the headset is in VR and the video is live. Anything else stops the robot, and the pedals must be released before it walks again. The mapping is the hand-off's own `drive.py` (`--pedals-dir`, default `~/Downloads/tfrp-pedal-drive-2026-11-23/tfrp-pedal-drive`) |
 | `--walk-max-vx` / `--walk-max-yaw` / `--walk-ramp` / `--rudder-turn` | 0.3 m/s / 0.3 rad/s / 1.0 s | Full toe brake / full rudder speeds (at most 0.6 m/s / 0.7 rad/s, the walking policy's limits) and the pedal ramp, on top of the robot's own ramp |
 
@@ -153,53 +153,88 @@ The Vision Pro sends 25 joints per hand. `teleop/tahiti/fingers.py` turns them i
 - **In VR** (pass-through mode): the robot is drawn from its measured joints.
   `--no-robot-view` turns it off.
 
-## Voice chat (Gemini Live), `--gemini`
+## Talking through the robot: `--voice-convert` and `--gemini`
 
-People near the robot talk to it, and Gemini answers through the robot's speaker. In the headset,
-both sides appear as subtitles under the camera picture. This laptop's speakers play what the person
-says (the robot's mic). Gemini also sees the head camera, about one frame a second, so it can answer
-"what do you see?".
+The person in front of the robot talks to it; you answer, and the robot's speaker says your words
+in another voice. Gemini listens along and suggests what you could say.
 
-```bash
-export GEMINI_API_KEY=...                 # https://aistudio.google.com/apikey
-./tahiti.sh --domain-id 34 --map direct --gemini
+```
+person --> robot mic --> this laptop's speakers/headset (you hear them)
+                    \--> Gemini Live (+ head camera, 1 frame/s) --> suggested reply, as text in VR
+you --> headset mic --> voice conversion (Seed-VC, GPU) --> robot speaker
 ```
 
-- **Starts on its own** with teleop, with nothing to press. It never moves the robot. If it fails
-  (no key, no network, the robot's audio off), the problem shows as a yellow "Voice chat: …" line in
-  the headset and teleop carries on.
-- **Robot side:** it needs `merai_audio` running, with the mic and speaker on
+```bash
+# once: put the key in the repo's .env (git-ignored; see .env.example), or export GEMINI_API_KEY
+#   GEMINI_API_KEY=...                    # https://aistudio.google.com/apikey
+./tahiti.sh --domain-id 34 --map direct --gemini --voice-convert puck
+```
+
+- **Wear a headset** on the laptop: you hear the person in it and speak into its mic. With open
+  laptop speakers and mic, the person's own voice would leak into the converter and come back out
+  of the robot.
+- **Starts on its own** with teleop, nothing to press, and never moves the robot. The voice is
+  converted only while you speak (a level gate, plus noise and background-voice removal); nothing
+  is sent to the robot while you are quiet. Delay: about 0.3 s for the conversion plus the network.
+- **Subtitles under the camera picture:** PERSON (what Gemini heard) and ROBOT (Gemini's suggestion).
+  They show the newest two lines of each and clear 6 s after the last word. Problems show as a
+  yellow "Voice chat: …" or "Your voice: …" line, and teleop carries on. "Your voice: loading…"
+  shows for about 7 s at start, while the model loads.
+  - `ego`: over the bottom of the video screen. Immersive: fixed low in your view.
+- **Echo:** the robot's mic is echo-cancelled against its own speaker, so neither Gemini nor your
+  headset hears your converted voice back.
+- **Robot side:** it needs `merai_audio` running (on the robot's Jetson, 192.168.0.51, since 2026-12-02), with the mic and speaker on
   (`python3 tools/services.py` in merai_sdk2 shows the status).
-- **Talking over the robot works.** The robot's mic is echo-cancelled against its own speaker, so
-  Gemini does not hear itself and stops when someone interrupts.
-- **Where the subtitles are:**
-  - `ego`: over the bottom of the video screen.
-  - immersive: fixed low in your view.
-  - They show the newest two lines from each side and clear 6 s after the last word.
+- **Each part runs in its own process,** so network, audio or GPU trouble cannot slow the arm loop.
+  A crashed part restarts after 5 s. Logs: `~/.cache/xr_teleoperate/voice-chat.log` and
+  `voice-convert.log`.
 - **How Gemini sees:** with WebRTC video, the headset sends one frame a second to the laptop, so
   the robot's Wi-Fi carries nothing extra. With JPEG video the laptop uses its own frames.
-- **Runs in its own process.** Network or audio trouble cannot slow the arm loop. If it crashes it
-  restarts after 5 s. Log: `~/.cache/xr_teleoperate/voice-chat.log`.
-- **Sessions:**
-  - Sessions are long: context compression keeps them going past Gemini's 2-minute limit for
-    audio and video.
-  - When the server closes a session, it resumes on its own.
+- **Gemini sessions** last: context compression keeps them going past the 2-minute audio and video
+  limit, and a session the server closes resumes on its own.
+
+### Voice conversion setup (once)
+
+It uses [voice_clone](../manipulation/voice_clone) (Seed-VC "tiny", the real-time model), in
+voice_clone's own Python environment: torch with CUDA, never `.venv-tahiti`. Teleop finds it at
+`../manipulation/voice_clone` or `$VOICE_CLONE`. The robot SDK needs Python 3.11+, so a small helper
+in `.venv-tahiti` streams the converted audio to the robot's speaker.
+
+Measured on this laptop (RTX 5080, on battery, so 0.3 s blocks): 70 ms of GPU time per block on
+average, with no late blocks. A test clip converted to `kore` scored 0.92 speaker similarity to
+kore (the source voice scored 0.64), and Whisper read back 99% of the characters.
+
+```bash
+cd ../manipulation/voice_clone && ./setup.sh     # once; the models (2.4 GB) download on the first run
+```
+
+Voices: the voice_clone presets (puck, fenrir, michael, onyx, echo, kore, aoede, heart, bella,
+nova, sky, george, emma, omega, alpha) or any clean 5–25 s WAV of a voice you have permission to use.
 
 | Flag | Effect |
 |---|---|
+| `--voice-convert VOICE` | your voice, converted to VOICE, out of the robot's speaker |
+| `--voice-mic SOURCE` | the PipeWire mic to use (default: the system's default mic) |
+| `--gemini` | Gemini listens and suggests replies, silently |
+| `--gemini-speak` | instead, Gemini answers aloud through the robot's speaker, as the robot (not with `--voice-convert`) |
 | `--gemini-model` | Gemini Live model (default `gemini-3.8-live`, or `$GEMINI_LIVE_MODEL`) |
-| `--gemini-voice` | voice name (default `Puck`; e.g. `Charon`, `Kore`, `Fenrir`, `Aoede`) |
-| `--gemini-prompt` | the robot's persona, replacing the built-in one |
+| `--gemini-voice` | Gemini's voice with `--gemini-speak` (default `Puck`) |
+| `--gemini-prompt` | Gemini's instructions, replacing the built-in ones |
 | `--gemini-no-vision` | Gemini does not see the camera |
-| `--gemini-no-monitor` | nothing on this laptop's speakers |
+| `--gemini-no-monitor` | the person's voice is not played on this laptop |
 
-Test without teleop (prints the conversation; Ctrl-C stops):
+Tests without teleop (Ctrl-C stops):
 
 ```bash
+VC="env -u PYTHONPATH ../manipulation/voice_clone/.venv/bin/python teleop/tahiti/voice_convert.py"
+$VC --list                                            # voices and microphones
+$VC --voice puck --out local                          # hear yourself converted (headphones)
+MERAI_DOMAIN_ID=34 MERAI_INTERFACE=wlp130s0f0 $VC --voice puck      # out of the robot's speaker
+
 P=".venv-tahiti/bin/python teleop/tahiti/voice_chat.py"
-env -u PYTHONPATH $P --audio local --no-vision        # laptop mic + speakers, no robot (use headphones)
-MERAI_DOMAIN_ID=34 MERAI_INTERFACE=wlp130s0f0 env -u PYTHONPATH $P   # the robot's mic + speaker + camera
-./tahiti.sh sim --input avp --gemini                  # subtitles in the Vision Pro, laptop audio
+env -u PYTHONPATH $P --audio local --no-vision        # Gemini on the laptop mic, replies printed
+MERAI_DOMAIN_ID=34 MERAI_INTERFACE=wlp130s0f0 env -u PYTHONPATH $P   # the robot's mic + camera
+./tahiti.sh sim --input avp --gemini --voice-convert puck           # subtitles in the Vision Pro
 ```
 
 When run alone, `voice_chat.py` reads the camera through `merai_manip.Camera`, which receives the

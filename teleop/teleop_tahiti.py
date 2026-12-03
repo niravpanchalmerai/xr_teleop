@@ -111,19 +111,33 @@ def parse_args():
     parser.add_argument("--walk-ramp", type=float, default=1.0, metavar="S",
                         help="seconds from stand to full speed and back, on top of the robot's own ramp (default 1.0)")
     parser.add_argument("--gemini", action="store_true",
-                        help="voice chat: people talk to the robot (its mic) and Gemini Live answers through its "
-                             "speaker; both sides as subtitles in the headset; the person's voice on this laptop's "
-                             "speakers. Needs GEMINI_API_KEY and merai_audio on the robot")
+                        help="Gemini Live hears the person (the robot's mic) and suggests what you could say; "
+                             "both as subtitles in the headset, the person's voice on this laptop's speakers. "
+                             "Gemini is silent: you answer (see --voice-convert). Needs GEMINI_API_KEY and "
+                             "merai_audio on the robot")
+    parser.add_argument("--gemini-speak", action="store_true",
+                        help="Gemini answers aloud through the robot's speaker, as the robot (not with --voice-convert)")
     parser.add_argument("--gemini-model", default=None, help="Gemini Live model (default: see voice_chat.py)")
-    parser.add_argument("--gemini-voice", default=None, help="Gemini voice name (default Puck)")
-    parser.add_argument("--gemini-prompt", default=None, help="the robot's persona (system instruction)")
+    parser.add_argument("--gemini-voice", default=None, help="Gemini voice name with --gemini-speak (default Puck)")
+    parser.add_argument("--gemini-prompt", default=None, help="Gemini's system instruction (default: see voice_chat.py)")
     parser.add_argument("--gemini-no-vision", action="store_true",
                         help="Gemini does not see the head camera (default: about one frame a second)")
     parser.add_argument("--gemini-no-monitor", action="store_true",
                         help="do not play the robot's mic on this laptop's speakers")
+    parser.add_argument("--voice-convert", default=None, metavar="VOICE",
+                        help="speak as the robot: your mic, converted live to VOICE (a voice_clone preset such as "
+                             "puck or kore, or a 5-25 s WAV), out of the robot's speaker. Wear a headset. Needs "
+                             "voice_clone set up (../manipulation/voice_clone or $VOICE_CLONE) and a CUDA GPU")
+    parser.add_argument("--voice-mic", default=None, metavar="SOURCE",
+                        help="PipeWire source for --voice-convert (default: the system's default mic; list them "
+                             "with voice_convert.py --list)")
     parser.add_argument("--interface", default=None, help="DDS network interface (default $MERAI_INTERFACE)")
     parser.add_argument("--domain-id", type=int, default=None, help="DDS domain (default $MERAI_DOMAIN_ID)")
     args = parser.parse_args()
+    if args.gemini_speak and args.voice_convert:
+        parser.error("--gemini-speak and --voice-convert both want the robot's speaker: pick one")
+    if args.gemini_speak:
+        args.gemini = True
     if not 0.0 < args.vel_scale <= 1.0:
         parser.error("--vel-scale must be in (0, 1]")
     # The walking policy's operator limits (merai_policy.yaml: lin_vel_x -0.6..0.7, ang_vel_z +-0.7).
@@ -357,15 +371,23 @@ def main() -> int:
         except TimeoutError as e:
             log(f"Inspire hands not driven: {e}")
     feed = HeadsetVideo(tv, image_shape, "webrtc" if webrtc_url else "jpeg", log=log) if use_video else None
-    voice = None
-    if args.gemini:
-        # Its own process: the network and audio never touch this loop. Starts now, hands-free.
-        from teleop.tahiti.voice_chat import VoiceChat
+    voice = converter = None
+    if args.gemini or args.voice_convert:
+        # Each in its own process: the network, audio and GPU never touch this loop. Both start
+        # now, hands-free, and share the subtitle area under the picture.
+        from teleop.tahiti.voice_chat import Subtitles, VoiceChat
 
-        voice = VoiceChat(tv, audio="robot", interface=args.interface, domain_id=args.domain_id,
-                          model=args.gemini_model, voice=args.gemini_voice, prompt=args.gemini_prompt,
-                          frame_source=tv.latest_vision_jpeg if gemini_vision else None,
-                          monitor=not args.gemini_no_monitor, log=log)
+        subtitles = Subtitles(tv)
+        if args.gemini:
+            voice = VoiceChat(subtitles, audio="robot", interface=args.interface, domain_id=args.domain_id,
+                              model=args.gemini_model, voice=args.gemini_voice, prompt=args.gemini_prompt,
+                              speak=args.gemini_speak, frame_source=tv.latest_vision_jpeg if gemini_vision else None,
+                              monitor=not args.gemini_no_monitor, log=log)
+        if args.voice_convert:
+            from teleop.tahiti.voice_convert import VoiceConvert
+
+            converter = VoiceConvert(subtitles, voice=args.voice_convert, mic=args.voice_mic,
+                                     interface=args.interface, domain_id=args.domain_id, log=log)
     sink = UpperBodySink(cfg, interface=args.interface, domain_id=args.domain_id,
                          low_rate=True, wait_walk=True)
     ctl = build_controller(cfg, ik_model, sink, arms=arms, vel_scale=args.vel_scale,
@@ -812,6 +834,8 @@ def main() -> int:
             hands.close()
         if voice is not None:
             voice.close()
+        if converter is not None:
+            converter.close()
         tv.close()
     log("stopped")
     return exit_code

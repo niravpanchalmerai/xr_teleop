@@ -1,18 +1,20 @@
-"""Talk to the robot: Gemini Live through the robot's mic and speaker.
+"""Gemini Live listens to the person in front of the robot and prompts the operator.
 
-    person --> robot mic (echo-cancelled, 16 kHz) --> Gemini Live --> robot speaker (24 kHz)
-                     \\--> this laptop's speakers (what the person says)
+    person --> robot mic (echo-cancelled, 16 kHz) --> Gemini Live --> a suggested reply, as text
+                     \\--> this laptop's speakers (the operator hears the person)
     head camera, about 1 frame a second --> Gemini (it can see)
     both transcripts --> subtitles in the headset (VoiceChat, used by teleop_tahiti.py --gemini)
 
+Gemini is silent by default: the operator answers, in the robot's voice (voice_convert.py).
+--speak gives Gemini the robot's speaker instead, with a robot persona.
+
 Standalone (prints the conversation; Ctrl-C stops):
-    GEMINI_API_KEY=... .venv-tahiti/bin/python teleop/tahiti/voice_chat.py              # robot mic + speaker
+    GEMINI_API_KEY=... .venv-tahiti/bin/python teleop/tahiti/voice_chat.py              # robot mic
     GEMINI_API_KEY=... .venv-tahiti/bin/python teleop/tahiti/voice_chat.py --audio local --no-vision
-                                                    # this laptop's mic + speakers (use headphones)
+                                                    # this laptop's mic (use headphones with --speak)
 
 The robot's mic is the ReSpeaker's processed channel, echo-cancelled against its own
-speaker, so Gemini does not hear itself and people can talk over it (barge-in).
-The laptop's mic has no echo cancellation: with --audio local, wear headphones.
+speaker, so neither Gemini nor the laptop hears what the robot says.
 
 Teleop runs this file as a child process (--json): a slow network or a crash here can
 never touch the arm loop. Child -> parent: one JSON object per line on stdout
@@ -35,6 +37,29 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILE = REPO_ROOT / ".env"
+
+
+def load_env_file(path: Path = ENV_FILE) -> None:
+    """KEY=value lines from the repo's .env (git-ignored) into os.environ, so GEMINI_API_KEY
+    need not be exported in every shell. A variable already set in the environment wins."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.removeprefix("export ").split("=", 1)
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key and value:
+            os.environ.setdefault(key, value)
+
+
+load_env_file()     # before the defaults below read the environment
 MIC_RATE = 16000                 # Gemini's input, and the robot mic's own rate
 GEMINI_RATE = 24000              # Gemini's audio output
 MIC_CHUNK_S = 0.1
@@ -46,12 +71,22 @@ MONITOR_PREBUFFER_S = 0.15       # ... and wait for this much after running dry 
 SUBTITLE_HOLD_S = 6.0            # subtitles clear this long after the last word
 SUBTITLE_MAX_CHARS = 280         # the headset shows the newest two lines of each anyway
 RESTART_S = 5.0
+MIC_REPORT_S = 10.0              # mic levels into the log this often
+CHILD_NICE = 10                  # voice processes run below teleop's CPU priority
 LOG_PATH = Path.home() / ".cache" / "xr_teleoperate" / "voice-chat.log"
 
 # The model the gemini-live-api-examples repo uses. --model overrides it.
 DEFAULT_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 DEFAULT_VOICE = "Puck"
-DEFAULT_PROMPT = (
+PROMPTER_PROMPT = (
+    "You are the prompter for a human operator who drives Tahiti, a friendly humanoid robot made by merai, "
+    "and talks through it in the robot's voice. You hear the person standing in front of the robot through "
+    "the microphone in its head (you never hear the operator), and you see through its head camera, about "
+    "one picture a second. Whenever the person finishes speaking, give only the line the operator could say "
+    "next as Tahiti: first person, natural, one or two short sentences. No quotes, no preamble, no stage "
+    "directions, no options. The operator drives the robot's body, so suggesting a movement is fine."
+)
+SPEAK_PROMPT = (
     "You are Tahiti, a friendly humanoid robot made by merai. People talk to you in person: you "
     "hear them through the microphone in your head and answer through your speaker. You also see "
     "through your head camera, about one picture a second. Speak naturally and keep answers short, "
@@ -150,10 +185,10 @@ class Player:
 
 
 class RobotAudio:
-    """The robot's mic and speaker (merai_manip.Audio, over the robot's DDS).
+    """The robot's mic and, with speak=True, its speaker (merai_manip.Audio, over the robot's DDS).
     Two clients: the mic is read in one thread while the speaker streams in another."""
 
-    def __init__(self, interface: str | None, domain_id: int | None) -> None:
+    def __init__(self, interface: str | None, domain_id: int | None, speak: bool = True) -> None:
         sys.path.insert(0, str(REPO_ROOT))
         from teleop.tahiti.robot import add_sdk_to_path
 
@@ -161,11 +196,11 @@ class RobotAudio:
         from merai_manip import Audio
 
         self.mic = Audio(interface, domain_id=domain_id, mic=True)
-        self.speaker = Audio(interface, domain_id=domain_id, mic=False)
+        self.speaker = Audio(interface, domain_id=domain_id, mic=False) if speak else None
         state = self.mic.state()
         if not state.get("mic_ok", True) or not state.get("mic_enabled", True):
             raise RuntimeError("the robot's mic is off or failed (tools/services.py mic on)")
-        if not state.get("speaker_enabled", True):
+        if speak and not state.get("speaker_enabled", True):
             raise RuntimeError("the robot's speaker is switched off (tools/services.py speaker on)")
 
     def chunks(self):
@@ -181,18 +216,19 @@ class RobotAudio:
         self.speaker.stop()
 
     def close(self) -> None:
-        try:
-            self.speaker.stop()
-        except Exception:
-            pass
+        if self.speaker is not None:
+            try:
+                self.speaker.stop()
+            except Exception:
+                pass
+            self.speaker.close()
         self.mic.close()
-        self.speaker.close()
 
 
 class LocalAudio:
     """This laptop's default mic and speakers. No echo cancellation: use headphones."""
 
-    def __init__(self) -> None:
+    def __init__(self, speak: bool = True) -> None:
         import sounddevice as sd
 
         self.mic_q: queue.Queue[bytes] = queue.Queue(maxsize=100)
@@ -206,7 +242,7 @@ class LocalAudio:
         self.input = sd.RawInputStream(samplerate=MIC_RATE, channels=1, dtype="int16",
                                        blocksize=int(MIC_RATE * MIC_CHUNK_S), callback=on_mic)
         self.input.start()
-        self.out = Player(GEMINI_RATE)
+        self.out = Player(GEMINI_RATE) if speak else None
 
     def chunks(self):
         while True:
@@ -221,12 +257,79 @@ class LocalAudio:
         self.out.write(pcm)
 
     def stop(self) -> None:
-        self.out.clear()
+        if self.out is not None:
+            self.out.clear()
 
     def close(self) -> None:
         self.input.stop()
         self.input.close()
-        self.out.close()
+        if self.out is not None:
+            self.out.close()
+
+
+class MicGain:
+    """Automatic gain for the robot's mic, before Gemini and the laptop speakers.
+
+    The ReSpeaker's processed channel is quiet: speech about -40 dBFS, where Gemini Live
+    transcribes nothing (measured 2026-12-03: nothing at -42 dBFS RMS, every word at -32).
+    Speech is raised toward TARGET_DB, by at most MAX_GAIN_DB. The speech level is never
+    taken below the noise floor + SPEECH_OVER_NOISE_DB, which caps the boost in silence
+    (the room hiss stays modest). gate() gives the laptop a version that is quiet between
+    words. int16 mono in and out; one call per mic chunk (about 0.1 s)."""
+
+    TARGET_DB = -22.0
+    MAX_GAIN_DB = 24.0
+    SPEECH_OVER_NOISE_DB = 10.0
+    RELEASE_DB_S = 3.0          # how fast the speech level falls after speech
+    NOISE_RISE_DB_S = 0.5       # how fast the noise floor may creep up (it drops at once)
+    GATE_OVER_NOISE_DB = 6.0
+    GATE_HOLD_S = 0.4
+    GATE_FLOOR = 0.25           # -12 dB between words, on the laptop only
+
+    def __init__(self, rate: int = MIC_RATE) -> None:
+        self.rate = rate
+        self.noise: float | None = None     # from the first chunk on
+        self.level = -60.0
+        self.gain_db = 0.0
+        self.gate_hold = 0.0
+        self.gate_gain = 1.0
+        self.peak = -120.0          # loudest chunk since the last report, before gain
+
+    def process(self, pcm: bytes) -> tuple[bytes, bytes]:
+        """Returns (for Gemini, for the laptop speakers)."""
+        import numpy as np
+
+        x = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        if not len(x):
+            return pcm, pcm
+        dt = len(x) / self.rate
+        rms = 20.0 * np.log10(np.sqrt(np.mean(x * x)) + 1e-9)
+        self.peak = max(self.peak, rms)
+        if self.noise is None or rms < self.noise:
+            self.noise = rms
+        else:
+            self.noise = min(self.noise + self.NOISE_RISE_DB_S * dt, -20.0)
+        self.level = rms if rms > self.level else self.level - self.RELEASE_DB_S * dt
+        self.level = max(self.level, self.noise + self.SPEECH_OVER_NOISE_DB)
+        gain_db = min(max(self.TARGET_DB - self.level, 0.0), self.MAX_GAIN_DB)
+        ramp = np.linspace(10 ** (self.gain_db / 20), 10 ** (gain_db / 20), len(x), dtype=np.float32)
+        self.gain_db = gain_db
+        y = np.tanh(x * ramp * 1.2) / 1.2 if gain_db > 0 else x        # soft limit: no clipping
+        if rms > self.noise + self.GATE_OVER_NOISE_DB:
+            self.gate_hold = self.GATE_HOLD_S
+        else:
+            self.gate_hold -= dt
+        target = 1.0 if self.gate_hold > 0 else self.GATE_FLOOR
+        gate = np.linspace(self.gate_gain, target, len(x), dtype=np.float32)
+        self.gate_gain = target
+        to_int16 = lambda v: (np.clip(v, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()  # noqa: E731
+        return to_int16(y), to_int16(y * gate)
+
+    def report(self) -> str:
+        text = (f"mic: loudest {self.peak:.0f} dBFS, noise {self.noise or -120:.0f} dBFS, gain {self.gain_db:+.0f} dB "
+                f"(speech below about -35 dBFS needs it)")
+        self.peak = -120.0
+        return text
 
 
 class Speaker(threading.Thread):
@@ -304,7 +407,7 @@ class Turns:
             if self.user_open and not self.out.as_json and self.user.strip():
                 self.out.emit(line=f"  you: {self.user.strip()}")
             self.gemini, self.gemini_open, self.user_open = "", True, False
-            self.out.state("speaking")
+            self.out.state("replying")
         if text:
             self.gemini += text
             if self.out.as_json:
@@ -340,8 +443,8 @@ class Chat:
     def open_audio(self) -> None:
         while not self.stop.is_set():
             try:
-                self.audio = RobotAudio(self.args.interface, self.args.domain_id) if self.args.audio == "robot" \
-                    else LocalAudio()
+                self.audio = RobotAudio(self.args.interface, self.args.domain_id, self.args.speak) \
+                    if self.args.audio == "robot" else LocalAudio(self.args.speak)
                 break
             except Exception as e:
                 self.out.state(f"error: {self.args.audio} audio: {e}")
@@ -353,17 +456,26 @@ class Chat:
                 self.monitor = Player(MIC_RATE, max_s=MONITOR_MAX_S, prebuffer_s=MONITOR_PREBUFFER_S)
             except Exception as e:
                 self.out.state(f"laptop speakers unavailable: {e}")
-        self.speaker = Speaker(self.audio, self.out)
-        self.speaker.start()
+        if self.args.speak:
+            self.speaker = Speaker(self.audio, self.out)
+            self.speaker.start()
 
     def mic_thread(self) -> None:
+        agc = MicGain() if self.args.mic_gain else None
+        next_report = time.monotonic() + MIC_REPORT_S
         while not self.stop.is_set():
             try:
                 for pcm in self.audio.chunks():
                     if self.stop.is_set():
                         return
+                    listen = pcm
+                    if agc is not None:
+                        pcm, listen = agc.process(pcm)
+                        if time.monotonic() >= next_report:      # into the log: real speech levels
+                            next_report = time.monotonic() + MIC_REPORT_S
+                            print(f"[voice] {agc.report()}", file=sys.stderr, flush=True)
                     if self.monitor is not None:
-                        self.monitor.write(pcm)
+                        self.monitor.write(listen)
                     self.loop.call_soon_threadsafe(self._queue_mic, pcm)
             except Exception as e:
                 if self.stop.is_set():
@@ -426,6 +538,8 @@ class Chat:
         from google.genai import types
 
         cfg = dict(
+            # AUDIO even when silent: native-audio Live models answer only in audio. The reply's
+            # text is its output transcription; silent mode just never plays the audio.
             response_modalities=[types.Modality.AUDIO],
             speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.args.voice))),
@@ -473,7 +587,8 @@ class Chat:
                 if sc is None:
                     continue
                 if sc.interrupted:
-                    self.speaker.clear()
+                    if self.speaker is not None:
+                        self.speaker.clear()
                     turns.end("interrupted")
                 if sc.input_transcription is not None and sc.input_transcription.text:
                     turns.heard(sc.input_transcription.text)
@@ -485,7 +600,8 @@ class Chat:
                             if "rate=" in blob.mime_type:
                                 rate = int(blob.mime_type.split("rate=")[1].split(";")[0])
                             turns.said()
-                            self.speaker.write(blob.data, rate)
+                            if self.speaker is not None:    # silent: the transcript is the reply
+                                self.speaker.write(blob.data, rate)
                 if sc.output_transcription is not None and sc.output_transcription.text:
                     turns.said(sc.output_transcription.text)
                 if sc.turn_complete:
@@ -556,7 +672,8 @@ class Chat:
                 if "HTTP 404" in text:
                     text = await asyncio.to_thread(self.explain_404, client)
                 self.out.state(f"reconnecting in {backoff:.0f} s: {text}")
-                self.speaker.clear()
+                if self.speaker is not None:
+                    self.speaker.clear()
                 try:
                     await asyncio.wait_for(self.stop_async.wait(), backoff)
                 except asyncio.TimeoutError:
@@ -618,13 +735,20 @@ def probe() -> int:
 
 
 def parse_args(argv=None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Gemini Live voice chat through the robot's mic and speaker")
+    p = argparse.ArgumentParser(description="Gemini Live listens through the robot's mic and suggests replies")
     p.add_argument("--audio", choices=["robot", "local"], default="robot",
                    help="robot: the robot's mic and speaker (default). local: this laptop's (use headphones)")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"Gemini Live model (default {DEFAULT_MODEL})")
-    p.add_argument("--voice", default=DEFAULT_VOICE, help=f"Gemini voice (default {DEFAULT_VOICE})")
-    p.add_argument("--prompt", default=DEFAULT_PROMPT, help="system instruction (the robot's persona)")
+    p.add_argument("--speak", action="store_true",
+                   help="Gemini answers aloud through the robot's speaker, as the robot (default: silent, "
+                        "its replies are suggestions for the operator, shown as text)")
+    p.add_argument("--voice", default=DEFAULT_VOICE, help=f"Gemini voice with --speak (default {DEFAULT_VOICE})")
+    p.add_argument("--prompt", default=None, help="system instruction (default: the operator's prompter; "
+                                                  "with --speak, the robot's persona)")
     p.add_argument("--no-vision", dest="vision", action="store_false", help="Gemini does not see the camera")
+    p.add_argument("--no-mic-gain", dest="mic_gain", action="store_false",
+                   help="no automatic gain on the robot's mic (it is quiet: Gemini misses speech below "
+                        "about -35 dBFS)")
     p.add_argument("--no-monitor", dest="monitor", action="store_false",
                    help="do not play the robot mic on this laptop's speakers")
     p.add_argument("--probe", action="store_true",
@@ -633,7 +757,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--interface", default=None, help="DDS network interface (default $MERAI_INTERFACE)")
     p.add_argument("--domain-id", type=int, default=None, help="DDS domain (default $MERAI_DOMAIN_ID)")
     args = p.parse_args(argv)
+    if args.prompt is None:
+        args.prompt = SPEAK_PROMPT if args.speak else PROMPTER_PROMPT
     if args.audio == "local":
+        args.mic_gain = False    # the laptop's mic is loud enough
         args.monitor = False     # the laptop mic on the laptop speakers would only feed back
     if not os.environ.get("GEMINI_API_KEY"):
         p.error("set GEMINI_API_KEY (https://aistudio.google.com/apikey)")
@@ -652,7 +779,7 @@ def main(argv=None) -> int:
         threading.Thread(target=chat.camera_thread, daemon=True, name="camera").start()
     elif args.vision:
         args.vision = False     # standalone on the laptop: no camera to show Gemini
-    out.state(f"starting ({args.audio} audio, model {args.model})")
+    out.state(f"starting ({args.audio} audio, model {args.model}, {'speaking' if args.speak else 'silent'})")
     try:
         chat.open_audio()
         if chat.audio is not None:
@@ -666,7 +793,7 @@ def main(argv=None) -> int:
 
 
 # =================================================================================
-# Parent side: runs the child, turns its transcripts into headset subtitles
+# Parent side: runs the children, turns their output into headset subtitles
 # =================================================================================
 
 def _tail(text: str) -> str:
@@ -677,91 +804,48 @@ def _tail(text: str) -> str:
     return "…" + cut[cut.find(" ") + 1:] if " " in cut else "…" + cut
 
 
-class VoiceChat:
-    """Runs voice_chat.py next to teleop and shows the conversation in the headset.
+class Subtitles:
+    """What the headset shows under the camera picture: the latest exchange (person, then
+    Gemini's reply) and one note per source for problems ("Voice chat: ...", "Your voice: ...").
+    tv: VRRobot (set_subtitle) or None. Thread-safe; show() also clears an old exchange."""
 
-    tv: VRRobot (set_subtitle) or None. frame_source: returns the newest camera JPEG (or None);
-    called from this class's own thread, once a second, never from the control loop.
-    Never raises after construction: problems show as a "Voice chat: ..." line in the headset."""
-
-    def __init__(self, tv, *, audio: str = "robot", interface: str | None = None, domain_id: int | None = None,
-                 model: str | None = None, voice: str | None = None, prompt: str | None = None,
-                 frame_source=None, monitor: bool = True, log=print) -> None:
-        self.tv, self.log, self.frame_source = tv, log, frame_source
-        self.cmd = [sys.executable, str(Path(__file__).resolve()), "--json", "--audio", audio]
-        if interface:
-            self.cmd += ["--interface", interface]
-        if domain_id is not None:
-            self.cmd += ["--domain-id", str(domain_id)]
-        for flag, value in (("--model", model), ("--voice", voice), ("--prompt", prompt)):
-            if value:
-                self.cmd += [flag, value]
-        if frame_source is None:
-            self.cmd.append("--no-vision")
-        if not monitor:
-            self.cmd.append("--no-monitor")
+    def __init__(self, tv) -> None:
+        self.tv = tv
         self.lock = threading.Lock()
         self.user = self.gemini = ""
         self.updated = 0.0
-        self.note: str | None = None
-        self.proc: subprocess.Popen | None = None
-        self.closing = threading.Event()
-        self._shown = None
+        self.notes: dict[str, str] = {}
         self._user_after_gemini = False
-        if not os.environ.get("GEMINI_API_KEY"):
-            self._set_note("no GEMINI_API_KEY on the laptop")
-            log("voice chat: GEMINI_API_KEY is not set: no voice chat")
-            self._show()
-            return
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        self._start()
-        threading.Thread(target=self._housekeeping, daemon=True, name="voice-chat").start()
+        self._shown = None
 
-    def _start(self) -> None:
-        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        self._stderr = open(LOG_PATH, "a", buffering=1)
-        self._stderr.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(self.cmd[:5])} ...\n")
-        self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr,
-                                     text=True, bufsize=1, env=env, start_new_session=True)
-        threading.Thread(target=self._read, args=(self.proc,), daemon=True, name="voice-chat-read").start()
-        self.log(f"voice chat: started (log {LOG_PATH})")
-
-    def _read(self, proc: subprocess.Popen) -> None:
-        for line in proc.stdout:
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue    # library chatter
-            if not isinstance(msg, dict):
-                continue
-            with self.lock:
-                if "user" in msg:
-                    if self.gemini and not self._user_after_gemini:
-                        self.gemini = ""            # a new exchange: the old reply goes
-                    self.user, self._user_after_gemini = str(msg["user"]), True
-                    self.updated = time.monotonic()
-                elif "gemini" in msg:
-                    self.gemini, self._user_after_gemini = str(msg["gemini"]), False
-                    self.updated = time.monotonic()
-                elif "turn" in msg:
-                    self.updated = time.monotonic()
-            if "state" in msg:
-                state = str(msg["state"])
-                self.log(f"voice chat: {state}")
-                ok = state in ("listening", "speaking") or state.startswith("starting")
-                self._set_note(None if ok else state)
-            if "turn" in msg:
-                with self.lock:
-                    if self.user or self.gemini:
-                        self.log(f"voice chat: person: {self.user!r} / robot: {self.gemini!r}"
-                                 + (" (interrupted)" if msg["turn"] == "interrupted" else ""))
-            self._show()
-
-    def _set_note(self, note: str | None) -> None:
+    def heard(self, text: str) -> None:
         with self.lock:
-            self.note = None if note is None else f"Voice chat: {note}"[:160]
+            if self.gemini and not self._user_after_gemini:
+                self.gemini = ""            # a new exchange: the old reply goes
+            self.user, self._user_after_gemini = text, True
+            self.updated = time.monotonic()
 
-    def _show(self) -> None:
+    def replied(self, text: str) -> None:
+        with self.lock:
+            self.gemini, self._user_after_gemini = text, False
+            self.updated = time.monotonic()
+
+    def touch(self) -> None:
+        with self.lock:
+            self.updated = time.monotonic()
+
+    def exchange(self) -> tuple[str, str]:
+        with self.lock:
+            return self.user, self.gemini
+
+    def note(self, source: str, text: str | None) -> None:
+        with self.lock:
+            if text:
+                self.notes[source] = text[:160]
+            else:
+                self.notes.pop(source, None)
+
+    def show(self) -> None:
         with self.lock:
             if self.updated and time.monotonic() - self.updated > SUBTITLE_HOLD_S:
                 self.user = self.gemini = ""
@@ -771,41 +855,74 @@ class VoiceChat:
                 lines.append({"who": "person", "text": _tail(self.user)})
             if self.gemini:
                 lines.append({"who": "robot", "text": _tail(self.gemini)})
-            if self.note:
-                lines.append({"who": "note", "text": self.note})
-        if lines != self._shown:
-            self._shown = lines
-            if self.tv is not None:
-                self.tv.set_subtitle(lines)
+            lines += [{"who": "note", "text": note} for note in self.notes.values()]
+            if lines != self._shown:
+                self._shown = lines
+                if self.tv is not None:
+                    self.tv.set_subtitle(lines)
 
-    def _send_frame(self) -> None:
-        try:
-            jpeg = self.frame_source()
-        except Exception:
+
+class ChildProcess:
+    """A helper process next to teleop: JSON lines on its stdout go to on_message(dict), its
+    stderr to log_path. Restarted RESTART_S after it dies; tick() runs every 0.2 s in between.
+    Never raises after construction. close() closes its stdin (EOF = stop), then kills it."""
+
+    def __init__(self, name: str, cmd: list[str], log_path: Path, *, on_message, on_exit, tick=None,
+                 log=print) -> None:
+        self.name, self.cmd, self.log_path = name, cmd, log_path
+        self.on_message, self.on_exit, self.tick, self.log = on_message, on_exit, tick, log
+        self.proc: subprocess.Popen | None = None
+        self.write_lock = threading.Lock()
+        self.closing = threading.Event()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._start()
+        threading.Thread(target=self._housekeeping, daemon=True, name=name).start()
+
+    def _start(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        self._stderr = open(self.log_path, "a", buffering=1)
+        self._stderr.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(self.cmd[:6])} ...\n")
+        # Lower CPU priority: loading a model or a busy network must never slow the arm loop.
+        self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr,
+                                     text=True, bufsize=1, env=env, start_new_session=True,
+                                     preexec_fn=lambda: os.nice(CHILD_NICE))
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True, name=f"{self.name}-read").start()
+        self.log(f"{self.name}: started (log {self.log_path})")
+
+    def _read(self, proc: subprocess.Popen) -> None:
+        for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue    # library chatter
+            if isinstance(msg, dict):
+                try:
+                    self.on_message(msg)
+                except Exception as e:
+                    self.log(f"{self.name}: bad message {msg!r}: {e}")
+
+    def send(self, msg: dict) -> None:
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
             return
-        if not jpeg or self.proc is None or self.proc.poll() is not None:
-            return
         try:
-            self.proc.stdin.write(json.dumps({"jpeg": base64.b64encode(jpeg).decode()}) + "\n")
-            self.proc.stdin.flush()
+            with self.write_lock:
+                proc.stdin.write(json.dumps(msg) + "\n")
+                proc.stdin.flush()
         except (BrokenPipeError, OSError, ValueError):
             pass
 
     def _housekeeping(self) -> None:
-        next_frame = 0.0
         while not self.closing.wait(0.2):
-            now = time.monotonic()
             if self.proc is not None and self.proc.poll() is not None:
-                self._set_note(f"stopped (code {self.proc.returncode}), restarting; see {LOG_PATH}")
-                self.log(f"voice chat: exited with code {self.proc.returncode}, restarting in {RESTART_S:.0f} s")
-                self._show()
+                code = self.proc.returncode
+                self.log(f"{self.name}: exited with code {code}, restarting in {RESTART_S:.0f} s")
+                self.on_exit(f"stopped (code {code}), restarting; see {self.log_path}")
                 if self.closing.wait(RESTART_S):
                     return
                 self._start()
-            if self.frame_source is not None and now >= next_frame:
-                next_frame = now + VISION_PERIOD_S
-                self._send_frame()
-            self._show()
+            if self.tick is not None:
+                self.tick()
 
     def close(self) -> None:
         self.closing.set()
@@ -818,8 +935,88 @@ class VoiceChat:
             pass
         try:
             proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):     # a second Ctrl-C: don't wait
             proc.kill()
+
+
+class VoiceChat:
+    """Runs voice_chat.py next to teleop and shows the conversation in the headset.
+
+    subtitles: a Subtitles (or a VRRobot / None, which gets its own). frame_source: returns the
+    newest camera JPEG (or None); called from this class's own thread, once a second, never
+    from the control loop. Never raises after construction: problems show as a
+    "Voice chat: ..." line in the headset."""
+
+    def __init__(self, subtitles, *, audio: str = "robot", interface: str | None = None,
+                 domain_id: int | None = None, model: str | None = None, voice: str | None = None,
+                 prompt: str | None = None, speak: bool = False, frame_source=None, monitor: bool = True,
+                 log=print) -> None:
+        self.sub = subtitles if isinstance(subtitles, Subtitles) else Subtitles(subtitles)
+        self.log, self.frame_source = log, frame_source
+        self.child: ChildProcess | None = None
+        self._next_frame = 0.0
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--json", "--audio", audio]
+        if interface:
+            cmd += ["--interface", interface]
+        if domain_id is not None:
+            cmd += ["--domain-id", str(domain_id)]
+        for flag, value in (("--model", model), ("--voice", voice), ("--prompt", prompt)):
+            if value:
+                cmd += [flag, value]
+        if speak:
+            cmd.append("--speak")
+        if frame_source is None:
+            cmd.append("--no-vision")
+        if not monitor:
+            cmd.append("--no-monitor")
+        if not os.environ.get("GEMINI_API_KEY"):
+            self._set_note("no GEMINI_API_KEY on the laptop")
+            log("voice chat: GEMINI_API_KEY is not set: no voice chat")
+            self.sub.show()
+            return
+        self.child = ChildProcess("voice chat", cmd, LOG_PATH, on_message=self._on_message,
+                                  on_exit=self._on_exit, tick=self._tick, log=log)
+
+    def _set_note(self, note: str | None) -> None:
+        self.sub.note("chat", None if note is None else f"Voice chat: {note}")
+
+    def _on_message(self, msg: dict) -> None:
+        if "user" in msg:
+            self.sub.heard(str(msg["user"]))
+        elif "gemini" in msg:
+            self.sub.replied(str(msg["gemini"]))
+        elif "turn" in msg:
+            self.sub.touch()
+            user, gemini = self.sub.exchange()
+            if user or gemini:
+                self.log(f"voice chat: person: {user!r} / gemini: {gemini!r}"
+                         + (" (interrupted)" if msg["turn"] == "interrupted" else ""))
+        if "state" in msg:
+            state = str(msg["state"])
+            self.log(f"voice chat: {state}")
+            ok = state in ("listening", "replying") or state.startswith("starting")
+            self._set_note(None if ok else state)
+        self.sub.show()
+
+    def _on_exit(self, text: str) -> None:
+        self._set_note(text)
+        self.sub.show()
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        if self.frame_source is not None and now >= self._next_frame:
+            self._next_frame = now + VISION_PERIOD_S
+            try:
+                jpeg = self.frame_source()
+            except Exception:
+                jpeg = None
+            if jpeg:
+                self.child.send({"jpeg": base64.b64encode(jpeg).decode()})
+        self.sub.show()
+
+    def close(self) -> None:
+        if self.child is not None:
+            self.child.close()
 
 
 if __name__ == "__main__":

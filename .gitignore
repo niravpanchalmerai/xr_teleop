@@ -25,3 +25,6 @@ episode_0*
 *.pkl
 /.venv-inspire/
 *.usd
+
+# Secrets: GEMINI_API_KEY etc. (see .env.example)
+/.env

@@ -70,8 +70,16 @@
         if ("camera" in data) cameraAim = data.camera;
         if ("subtitle" in data) { subtitle = Array.isArray(data.subtitle) ? data.subtitle : []; subtitleDirty = true; }
       };
+      ws.onclose = () => {
+        // Teleop stopped (or the network dropped): say so, instead of leaving its last message up.
+        statusLines = ["NOT CONNECTED TO THE LAPTOP", "Teleop has stopped, or the network dropped.",
+                       "This page reconnects by itself when teleop runs again."];
+        statusDirty = true;
+        subtitle = []; subtitleDirty = true;
+      };
     } catch (e) { /* retried below */ }
   };
+  setInterval(connect, 1000);   // also outside VR: a restarted teleop is found again without a reload
   // Robot head camera: JPEG frames as binary messages, newest wins.
   let videoTexture = null, videoAspect = 4 / 3, videoT = -1e9, decoding = false;
   const onVideo = (buffer) => {
