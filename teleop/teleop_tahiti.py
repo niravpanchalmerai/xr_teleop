@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 VIDEO_LOST_S = 1.0
 VIDEO_BACK_S = 0.5      # video fresh this long after a video freeze: resume on its own
 CERT_HELP = "run teleop/tahiti/make_avp_cert.sh first"
+DEFAULT_OPERATOR_VOICE = "omega"   # --voice-mode operator without --voice-convert
 
 
 def parse_args():
@@ -124,6 +125,12 @@ def parse_args():
                         help="Gemini does not see the head camera (default: about one frame a second)")
     parser.add_argument("--gemini-no-monitor", action="store_true",
                         help="do not play the robot's mic on this laptop's speakers")
+    parser.add_argument("--voice-mode", choices=["operator", "gemini"], default=None,
+                        help="one switch for the whole voice setup. operator: you talk through the robot in a "
+                             "converted voice (--voice-convert, default omega) while Gemini listens and suggests "
+                             "replies as subtitles. gemini: Gemini Live hears the person and answers aloud "
+                             "through the robot's speaker, as the robot. Both: the person on this laptop's "
+                             "speakers and both sides as subtitles in the headset")
     parser.add_argument("--voice-convert", default=None, metavar="VOICE",
                         help="speak as the robot: your mic, converted live to VOICE (a voice_clone preset such as "
                              "puck or kore, or a 5-25 s WAV), out of the robot's speaker. Wear a headset. Needs "
@@ -134,6 +141,15 @@ def parse_args():
     parser.add_argument("--interface", default=None, help="DDS network interface (default $MERAI_INTERFACE)")
     parser.add_argument("--domain-id", type=int, default=None, help="DDS domain (default $MERAI_DOMAIN_ID)")
     args = parser.parse_args()
+    if args.voice_mode == "operator":
+        if args.gemini_speak:
+            parser.error("--voice-mode operator: you have the robot's speaker; drop --gemini-speak")
+        args.gemini = True
+        args.voice_convert = args.voice_convert or DEFAULT_OPERATOR_VOICE
+    elif args.voice_mode == "gemini":
+        if args.voice_convert:
+            parser.error("--voice-mode gemini: Gemini has the robot's speaker; drop --voice-convert")
+        args.gemini = args.gemini_speak = True
     if args.gemini_speak and args.voice_convert:
         parser.error("--gemini-speak and --voice-convert both want the robot's speaker: pick one")
     if args.gemini_speak:
@@ -378,6 +394,11 @@ def main() -> int:
         from teleop.tahiti.voice_chat import Subtitles, VoiceChat
 
         subtitles = Subtitles(tv)
+        if args.gemini_speak:
+            log("voice: Gemini answers the person aloud through the robot's speaker; both sides as subtitles")
+        elif args.voice_convert:
+            log(f"voice: you speak through the robot as {args.voice_convert}"
+                + ("; Gemini listens and suggests replies as subtitles" if args.gemini else ""))
         if args.gemini:
             voice = VoiceChat(subtitles, audio="robot", interface=args.interface, domain_id=args.domain_id,
                               model=args.gemini_model, voice=args.gemini_voice, prompt=args.gemini_prompt,

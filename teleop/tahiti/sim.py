@@ -72,6 +72,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--gemini", action="store_true",
                         help="Gemini Live hears this laptop's mic and suggests replies, as subtitles in the "
                              "headset. Needs GEMINI_API_KEY")
+    parser.add_argument("--voice-mode", choices=["operator", "gemini"], default=None,
+                        help="operator: your mic converted (--voice-convert, default omega) on your headphones, "
+                             "Gemini suggests replies as subtitles. gemini: Gemini answers aloud on your "
+                             "headphones. This laptop's mic stands in for the robot's (use headphones)")
     parser.add_argument("--voice-convert", default=None, metavar="VOICE",
                         help="your mic, converted live to VOICE (voice_clone preset or WAV), on this laptop's "
                              "headphones: what the robot would say. Needs voice_clone and a CUDA GPU")
@@ -79,6 +83,13 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="web UI address (default: this laptop only)")
     parser.add_argument("--port", type=int, default=8080, help="web UI port")
     args = parser.parse_args(argv)
+    args.gemini_speak = args.voice_mode == "gemini"
+    if args.voice_mode:
+        args.gemini = True
+        if args.voice_mode == "operator":
+            args.voice_convert = args.voice_convert or "omega"
+        elif args.voice_convert:
+            parser.error("--voice-mode gemini: Gemini has the speaker; drop --voice-convert")
     if not 0.0 < args.vel_scale <= 1.0:
         parser.error("--vel-scale must be in (0, 1]")
     if args.input == "browser" and args.map == "direct":
@@ -521,7 +532,8 @@ def run(args, stop: threading.Event | None = None, on_ready=None) -> int:
         subtitles = Subtitles(tv)
         sim_log = lambda text: print(f"[sim] {text}", flush=True)  # noqa: E731
         if args.gemini:
-            voice = VoiceChat(subtitles, audio="local", frame_source=None, monitor=False, log=sim_log)
+            voice = VoiceChat(subtitles, audio="local", speak=args.gemini_speak, frame_source=None,
+                              monitor=False, log=sim_log)
         if args.voice_convert:
             from .voice_convert import VoiceConvert
 

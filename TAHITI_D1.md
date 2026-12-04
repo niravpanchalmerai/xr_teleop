@@ -167,8 +167,22 @@ you --> headset mic --> voice conversion (Seed-VC, GPU) --> robot speaker
 ```bash
 # once: put the key in the repo's .env (git-ignored; see .env.example), or export GEMINI_API_KEY
 #   GEMINI_API_KEY=...                    # https://aistudio.google.com/apikey
-./tahiti.sh --domain-id 34 --map direct --gemini --voice-convert puck
+./tahiti.sh --domain-id 34 --map direct --voice-mode operator      # you talk, as omega
+./tahiti.sh --domain-id 34 --map direct --voice-mode gemini        # Gemini talks, as the robot
 ```
+
+Two modes, picked at start with `--voice-mode`:
+
+| | `operator` | `gemini` |
+|---|---|---|
+| The person (robot mic) | on this laptop's speakers, to Gemini, as a PERSON subtitle | same |
+| Who answers | you: your mic, converted to omega (`--voice-convert VOICE` for another), out of the robot | Gemini Live, aloud through the robot's speaker (`--gemini-voice`, default Puck) |
+| ROBOT subtitle | Gemini's suggested reply, for you to say | what Gemini says |
+
+The robot's mic is quiet (speech about -40 dBFS, where Gemini hears nothing), so it gets automatic
+gain of up to +24 dB before Gemini and the laptop speakers. While Gemini talks in `gemini` mode the
+gain is held to +6 dB, so the echo canceller's leftovers do not make Gemini interrupt itself. The
+mic levels go into `voice-chat.log` every 10 s.
 
 - **Wear a headset** on the laptop: you hear the person in it and speak into its mic. With open
   laptop speakers and mic, the person's own voice would leak into the converter and come back out
@@ -213,6 +227,7 @@ nova, sky, george, emma, omega, alpha) or any clean 5–25 s WAV of a voice you 
 
 | Flag | Effect |
 |---|---|
+| `--voice-mode operator\|gemini` | the whole voice setup in one switch (above) |
 | `--voice-convert VOICE` | your voice, converted to VOICE, out of the robot's speaker |
 | `--voice-mic SOURCE` | the PipeWire mic to use (default: the system's default mic) |
 | `--gemini` | Gemini listens and suggests replies, silently |
@@ -234,7 +249,7 @@ MERAI_DOMAIN_ID=34 MERAI_INTERFACE=wlp130s0f0 $VC --voice puck      # out of the
 P=".venv-tahiti/bin/python teleop/tahiti/voice_chat.py"
 env -u PYTHONPATH $P --audio local --no-vision        # Gemini on the laptop mic, replies printed
 MERAI_DOMAIN_ID=34 MERAI_INTERFACE=wlp130s0f0 env -u PYTHONPATH $P   # the robot's mic + camera
-./tahiti.sh sim --input avp --gemini --voice-convert puck           # subtitles in the Vision Pro
+./tahiti.sh sim --input avp --voice-mode operator   # or gemini: both modes in the Vision Pro, laptop audio
 ```
 
 When run alone, `voice_chat.py` reads the camera through `merai_manip.Camera`, which receives the

@@ -12,6 +12,164 @@
 </div>
 
 
+# 🤖 Tahiti D1 stack: install on a new laptop
+
+This fork drives the **merai Tahiti D1** (tahiti-d1-004) from an **Apple Vision Pro**. It also adds
+voice: Gemini Live, and your voice converted live into another voice. Usage is in
+[TAHITI_D1.md](TAHITI_D1.md). This section installs the same stack from scratch. The upstream
+Unitree instructions further down are not needed for the Tahiti.
+
+### What you need
+
+- **Laptop:** Ubuntu 24.04 (22.04 works), x86_64. For voice conversion, an NVIDIA GPU with 8 GB or
+  more and driver 570 or newer (this laptop: RTX 5080, driver 580). With an older driver you can
+  still run teleop and Gemini; leave out `--voice-convert`.
+- **Network:** the laptop on the robot's Wi-Fi (`Local_5G`, 192.168.0.x). Robot computer: `.50`.
+  Jetson (camera, mic, speaker): `.51`. DDS domain: **34**.
+- **Wired headset** on the laptop for voice: you hear the person in it and speak into its mic.
+- **Accounts:** a Gemini API key (https://aistudio.google.com/apikey) on a project with billing in
+  good standing.
+
+### Folder layout
+
+The code finds its sibling repos by these paths (override with `MERAI_SDK2` / `VOICE_CLONE`):
+
+```
+~/Documents/xr_teleoperate              this repo
+~/Documents/manipulation/merai_sdk2     merai robot SDK
+~/Documents/manipulation/voice_clone    voice conversion (Seed-VC)
+~/Documents/inspire_hand_ws             Inspire hand SDK (only for --hand-backend inspire)
+```
+
+### 1. System packages
+
+```bash
+sudo apt update
+sudo apt install -y git curl ufw libportaudio2 pulseaudio-utils pipewire-pulse
+curl -LsSf https://astral.sh/uv/install.sh | sh        # uv: Python versions and venvs
+exec $SHELL                                            # puts uv on PATH
+nvidia-smi                                             # GPU check (voice conversion only)
+```
+
+### 2. Clone the repos
+
+```bash
+mkdir -p ~/Documents/manipulation && cd ~/Documents
+git clone https://github.com/niravpanchalmerai/xr_teleop.git xr_teleoperate
+git -C xr_teleoperate checkout voicechat              # the branch with voice chat / conversion
+git clone https://github.com/aditya-merai/merai_sdk2.git manipulation/merai_sdk2
+git clone https://github.com/shivubind/voice_clone.git manipulation/voice_clone
+git clone https://github.com/NaCl-1374/inspire_hand_ws.git   # optional, see step 6
+```
+
+Keep `merai_sdk2` up to date (`git pull`). When the robot's software changes, an old SDK on the
+laptop stops matching it. For example, voice chat then shows "no audio state in 5.0 s".
+
+### 3. Teleop environment (`.venv-tahiti`, Python 3.12)
+
+```bash
+cd ~/Documents/xr_teleoperate
+git submodule update --init --depth 1 teleop/televuer
+uv venv --python 3.12 .venv-tahiti
+uv pip install --python .venv-tahiti/bin/python -r requirements_tahiti.txt
+uv pip install --python .venv-tahiti/bin/python --no-deps -e teleop/televuer
+```
+
+The merai SDK needs Python 3.12 and is not pip-installed: teleop adds `merai_sdk2` to its path.
+Always start teleop with `./tahiti.sh` (or `env -u PYTHONPATH ...`). A ROS `PYTHONPATH` in your
+shell would break it.
+
+### 4. Vision Pro certificate and firewall
+
+```bash
+sudo ufw allow 8012/tcp                  # the headset connects here
+sudo ufw allow 8013/tcp                  # only while installing the certificate
+teleop/tahiti/make_avp_cert.sh --serve   # writes ~/.config/xr_teleoperate/{cert,key,rootCA}.pem
+```
+
+On the Vision Pro:
+1. Open the printed URL in Safari and allow the profile download.
+2. **Settings > General > VPN & Device Management**: install the profile.
+3. **Settings > General > About > Certificate Trust Settings**: turn on full trust for
+   `xr-teleoperate local root`.
+
+Then press Ctrl-C on the laptop and run `sudo ufw delete allow 8013/tcp`. If the laptop's IP
+changes later, run `teleop/tahiti/make_avp_cert.sh` again; the headset needs nothing new.
+
+### 5. Voice: Gemini key and voice conversion
+
+```bash
+cd ~/Documents/xr_teleoperate
+cp .env.example .env && chmod 600 .env   # then put GEMINI_API_KEY=... in .env (git-ignored)
+
+cd ~/Documents/manipulation/voice_clone
+./setup.sh      # Seed-VC + Python 3.10 env; picks torch 2.7.1/CUDA 12.8 on RTX 50xx, else 2.4/12.4
+```
+
+The first conversion downloads about 2.4 GB of models into `voice_clone/seed-vc/checkpoints/`.
+
+### 6. Inspire hands from the laptop (optional)
+
+Only needed for `--hand-backend inspire`, when the hands are cabled to the laptop instead of the
+robot. By default, teleop uses the robot's own hand service and needs nothing here.
+
+```bash
+uv python install 3.10
+cd ~/Documents/xr_teleoperate
+PYTHON310=$(uv python find 3.10) teleop/tahiti/make_inspire_venv.sh   # builds .venv-inspire
+```
+
+The hands are at 192.168.123.210 (left) and .211 (right). Give the laptop's Ethernet port a
+192.168.123.x address, for example 192.168.123.222/24.
+
+### 7. Check the install
+
+None of these move the robot.
+
+```bash
+cd ~/Documents/xr_teleoperate
+./tahiti.sh sim                                        # browser simulator: http://localhost:8080
+./tahiti.sh --help | head -5                           # teleop starts (merai SDK found)
+
+# On the robot's network:
+cd ~/Documents/manipulation/merai_sdk2
+MERAI_DOMAIN_ID=34 MERAI_INTERFACE=<wifi-iface> env -u PYTHONPATH \
+  ~/Documents/xr_teleoperate/.venv-tahiti/bin/python tools/services.py   # mic, speaker, camera: on
+
+cd ~/Documents/xr_teleoperate
+VC="env -u PYTHONPATH ../manipulation/voice_clone/.venv/bin/python teleop/tahiti/voice_convert.py"
+$VC --list                                             # voices and microphones
+$VC --voice omega --out local                          # hear yourself as omega (headphones)
+env -u PYTHONPATH .venv-tahiti/bin/python teleop/tahiti/voice_chat.py --audio local --no-vision
+                                                       # talk to Gemini: replies printed, silent
+```
+
+Find `<wifi-iface>` with `ip -br addr` (here: `wlp130s0f0`).
+
+### 8. Run
+
+```bash
+./tahiti.sh --domain-id 34 --map direct --vel-scale 1.0 --voice-mode operator   # you talk, as omega
+./tahiti.sh --domain-id 34 --map direct --vel-scale 1.0 --voice-mode gemini     # Gemini talks
+```
+
+Open the printed `https://<laptop-ip>:8012/...` URL on the Vision Pro and tap **Enter VR**. The
+robot must be in `WALK_TELEOP`, with a second person holding the gamepad. Before every session,
+check the robot's console at `http://robot-4.local` for problems. Safety rules, flags and
+troubleshooting are in [TAHITI_D1.md](TAHITI_D1.md).
+
+### Versions this was tested with
+
+| Part | Version |
+|---|---|
+| `.venv-tahiti` | Python 3.12.13; pins in `requirements_tahiti.txt` (vuer 0.0.60, mujoco 4.0.1, mink 1.4.0, google-genai 3.6.1, sounddevice 0.5.6) |
+| merai_sdk2 | `3671741` (2026-12-03, speaker volume and mic gain) |
+| voice_clone `.venv` | Python 3.10, torch 2.7.1+cu128, Seed-VC `51383ef` |
+| `.venv-inspire` | Python 3.10, cyclonedds 0.10.2, pymodbus 3.6.9 |
+| Gemini Live model | `gemini-3.8-live` (API v1beta) |
+
+---
+
 # 📺 Video Demo
 
 <p align="center">

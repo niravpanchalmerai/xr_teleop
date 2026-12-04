@@ -72,6 +72,8 @@ SUBTITLE_HOLD_S = 6.0            # subtitles clear this long after the last word
 SUBTITLE_MAX_CHARS = 280         # the headset shows the newest two lines of each anyway
 RESTART_S = 5.0
 MIC_REPORT_S = 10.0              # mic levels into the log this often
+MAX_GAIN_WHILE_SPEAKING_DB = 6.0 # --speak: mic gain cap while Gemini's voice plays on the robot
+SPEAKER_TAIL_S = 0.6             # ... and this long after (robot playback lead + room echo)
 CHILD_NICE = 10                  # voice processes run below teleop's CPU priority
 LOG_PATH = Path.home() / ".cache" / "xr_teleoperate" / "voice-chat.log"
 
@@ -295,8 +297,8 @@ class MicGain:
         self.gate_gain = 1.0
         self.peak = -120.0          # loudest chunk since the last report, before gain
 
-    def process(self, pcm: bytes) -> tuple[bytes, bytes]:
-        """Returns (for Gemini, for the laptop speakers)."""
+    def process(self, pcm: bytes, max_gain_db: float | None = None) -> tuple[bytes, bytes]:
+        """Returns (for Gemini, for the laptop speakers). max_gain_db lowers the cap for this chunk."""
         import numpy as np
 
         x = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
@@ -311,7 +313,8 @@ class MicGain:
             self.noise = min(self.noise + self.NOISE_RISE_DB_S * dt, -20.0)
         self.level = rms if rms > self.level else self.level - self.RELEASE_DB_S * dt
         self.level = max(self.level, self.noise + self.SPEECH_OVER_NOISE_DB)
-        gain_db = min(max(self.TARGET_DB - self.level, 0.0), self.MAX_GAIN_DB)
+        cap = self.MAX_GAIN_DB if max_gain_db is None else min(max_gain_db, self.MAX_GAIN_DB)
+        gain_db = min(max(self.TARGET_DB - self.level, 0.0), cap)
         ramp = np.linspace(10 ** (self.gain_db / 20), 10 ** (gain_db / 20), len(x), dtype=np.float32)
         self.gain_db = gain_db
         y = np.tanh(x * ramp * 1.2) / 1.2 if gain_db > 0 else x        # soft limit: no clipping
@@ -341,11 +344,19 @@ class Speaker(threading.Thread):
         self.q: queue.Queue = queue.Queue()
         self.generation = 0
         self.slice_bytes = int(PLAY_SLICE_S * GEMINI_RATE) * 2
+        self.busy_until = 0.0       # monotonic time the queued reply ends (about)
 
     def write(self, pcm: bytes, rate: int) -> None:
+        now = time.monotonic()
+        self.busy_until = max(self.busy_until, now) + len(pcm) / 2 / rate
         self.q.put((self.generation, pcm, rate))
 
+    def busy(self) -> bool:
+        """Gemini is (still) coming out of the robot's speaker, or just was."""
+        return time.monotonic() < self.busy_until + SPEAKER_TAIL_S
+
     def clear(self) -> None:
+        self.busy_until = 0.0
         self.generation += 1
         try:
             while True:
@@ -470,7 +481,10 @@ class Chat:
                         return
                     listen = pcm
                     if agc is not None:
-                        pcm, listen = agc.process(pcm)
+                        # While Gemini talks, the echo canceller's leftovers must not be boosted
+                        # into something Gemini hears (it would interrupt itself).
+                        speaking = self.speaker is not None and self.speaker.busy()
+                        pcm, listen = agc.process(pcm, MAX_GAIN_WHILE_SPEAKING_DB if speaking else None)
                         if time.monotonic() >= next_report:      # into the log: real speech levels
                             next_report = time.monotonic() + MIC_REPORT_S
                             print(f"[voice] {agc.report()}", file=sys.stderr, flush=True)
