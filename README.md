@@ -45,7 +45,7 @@ The code finds its sibling repos by these paths (override with `MERAI_SDK2` / `V
 
 ```bash
 sudo apt update
-sudo apt install -y git curl ufw libportaudio2 pulseaudio-utils pipewire-pulse
+sudo apt install -y git curl ufw libportaudio2 pulseaudio-utils pipewire-pulse poppler-utils
 curl -LsSf https://astral.sh/uv/install.sh | sh        # uv: Python versions and venvs
 exec $SHELL                                            # puts uv on PATH
 nvidia-smi                                             # GPU check (voice conversion only)
@@ -107,6 +107,13 @@ cd ~/Documents/manipulation/voice_clone
 ```
 
 The first conversion downloads about 2.4 GB of models into `voice_clone/seed-vc/checkpoints/`.
+
+Product knowledge for Gemini, built from the Meril brochures folder (copy it to this laptop first):
+
+```bash
+cd ~/Documents/xr_teleoperate
+env -u PYTHONPATH .venv-tahiti/bin/python teleop/tahiti/knowledge.py build ~/Documents/Meril_Products
+```
 
 ### 6. Inspire hands from the laptop (optional)
 

@@ -175,8 +175,10 @@ def parse_args():
 ARGS = parse_args()
 sys.argv = sys.argv[:1]
 
+from teleop.tahiti.voice_chat import load_env_file  # noqa: E402
 from teleop.tahiti.robot import add_sdk_to_path, build_controller, build_tahiti
 
+load_env_file()     # the repo's .env (GEMINI_API_KEY, MERAI_CAMERA_HOST, ...); the shell's values win
 add_sdk_to_path()
 
 from merai_teleop.controller import Abort, State

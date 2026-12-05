@@ -17,3 +17,5 @@ fast-simplification==0.2.0
 # Voice chat (--gemini): Gemini Live, and the laptop speakers (PortAudio)
 google-genai==3.6.1
 sounddevice==0.5.6
+# Product knowledge for Gemini (teleop/tahiti/knowledge.py build): the USP spreadsheet
+openpyxl==3.1.5

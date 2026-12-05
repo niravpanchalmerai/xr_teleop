@@ -207,6 +207,32 @@ mic levels go into `voice-chat.log` every 10 s.
 - **Gemini sessions** last: context compression keeps them going past the 2-minute audio and video
   limit, and a session the server closes resumes on its own.
 
+### Product knowledge (Meril brochures)
+
+Gemini answers questions about Meril products from the company's own documents, not the web.
+Build the index once from the folder of brochures (PDF) and the USP sheet (xlsx). Rerun it
+when documents change; files already read are cached, so only new ones cost time:
+
+```bash
+env -u PYTHONPATH .venv-tahiti/bin/python teleop/tahiti/knowledge.py build ~/Documents/Meril_Products
+env -u PYTHONPATH .venv-tahiti/bin/python teleop/tahiti/knowledge.py search "Myval sizes"   # try it
+```
+
+- **Reading the documents:** brochures with real text are read locally. Brochures whose text is
+  only in pictures (about half) are read page by page by Gemini.
+- **What is stored:** the index (text passages, embeddings, and a one-line catalog of every
+  document) goes in `~/.cache/xr_teleoperate/knowledge/`.
+- **In a conversation:**
+  - Gemini gets the catalog in its instructions and a `lookup_products` tool. This program
+    answers the tool from the local index in well under a second: keyword and meaning search,
+    merged.
+  - For questions that are not about Meril products, Gemini may use Google Search.
+  - Each lookup is logged in `voice-chat.log`.
+- **Both voice modes use it.** In `operator` mode it makes the suggested replies accurate.
+- **Without an index,** Gemini works as before.
+- **Flags** on `voice_chat.py`: `--no-knowledge` turns the lookups off, `--no-web-search` turns
+  Google Search off.
+
 ### Voice conversion setup (once)
 
 It uses [voice_clone](../manipulation/voice_clone) (Seed-VC "tiny", the real-time model), in

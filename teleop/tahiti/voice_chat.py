@@ -71,6 +71,7 @@ MONITOR_PREBUFFER_S = 0.15       # ... and wait for this much after running dry 
 SUBTITLE_HOLD_S = 6.0            # subtitles clear this long after the last word
 SUBTITLE_MAX_CHARS = 280         # the headset shows the newest two lines of each anyway
 RESTART_S = 5.0
+DEFAULT_KNOWLEDGE_DIR = Path.home() / ".cache" / "xr_teleoperate" / "knowledge"
 MIC_REPORT_S = 10.0              # mic levels into the log this often
 MAX_GAIN_WHILE_SPEAKING_DB = 6.0 # --speak: mic gain cap while Gemini's voice plays on the robot
 SPEAKER_TAIL_S = 0.6             # ... and this long after (robot playback lead + room echo)
@@ -106,6 +107,20 @@ SPEAK_PROMPT = (
     "things, damaging property), politely refuse in one short sentence, for example "
     "'Sorry, I can't do that.'"
 )
+
+
+KNOWLEDGE_PROMPT = (
+    "\n\nProduct knowledge: you have a tool, lookup_products, that searches Meril's official product "
+    "brochures and product USP sheet. For ANY question about a Meril product (what it is, how it works, "
+    "features, specifications, sizes, indications, codes, comparisons between Meril products), call "
+    "lookup_products first, then answer only from what it returns. Never use web search for Meril "
+    "products and never guess their details; if the lookup has nothing, say you do not have that "
+    "detail. Ask the lookup in plain words with the product name, e.g. 'Myval THV available sizes'. "
+    "For anything that is not about Meril products you may use Google Search or what you know. "
+    "Keep spoken answers short; offer more detail if asked.\n"
+    "Meril products in the documents:\n"
+)
+LOOKUP_TOOL = "lookup_products"
 
 
 # =================================================================================
@@ -456,6 +471,7 @@ class Chat:
         self.monitor: Player | None = None
         self.frame: tuple[bytes, float] | None = None     # newest JPEG and when it arrived
         self.handle: str | None = None                    # session resumption
+        self.knowledge = None                               # knowledge.Knowledge, or None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.mic_q: asyncio.Queue | None = None
         self.stop = threading.Event()
@@ -568,7 +584,8 @@ class Chat:
             response_modalities=[types.Modality.AUDIO],
             speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.args.voice))),
-            system_instruction=types.Content(parts=[types.Part(text=self.args.prompt)]),
+            system_instruction=types.Content(parts=[types.Part(text=self.system_prompt())]),
+            tools=self.tools(),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             # Without it, audio + video sessions end after about 2 minutes.
@@ -578,6 +595,45 @@ class Chat:
         if self.args.vision:
             cfg["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_LOW
         return types.LiveConnectConfig(**cfg)
+
+    def system_prompt(self) -> str:
+        if self.knowledge is None:
+            return self.args.prompt
+        return self.args.prompt + KNOWLEDGE_PROMPT + self.knowledge.catalog
+
+    def tools(self) -> list:
+        from google.genai import types
+
+        tools = []
+        if self.knowledge is not None:
+            tools.append(types.Tool(function_declarations=[types.FunctionDeclaration(
+                name=LOOKUP_TOOL,
+                description="Search Meril's official product brochures and USP sheet. Use for every "
+                            "question about a Meril product. Returns the matching passages.",
+                parameters=types.Schema(type="OBJECT", properties={"query": types.Schema(
+                    type="STRING", description="what to find, in plain words, with the product name")},
+                    required=["query"]))]))
+        if self.args.web_search:
+            tools.append(types.Tool(google_search=types.GoogleSearch()))
+        return tools
+
+    async def answer_tool_calls(self, session, tool_call) -> None:
+        """lookup_products from the local index; anything else is refused politely."""
+        from google.genai import types
+
+        responses = []
+        for fc in tool_call.function_calls or []:
+            query = str((fc.args or {}).get("query", ""))
+            if fc.name == LOOKUP_TOOL and self.knowledge is not None:
+                t0 = time.monotonic()
+                result = await asyncio.to_thread(self.knowledge.search, query)
+                print(f"[voice] lookup {query!r}: {len(result)} chars in {time.monotonic() - t0:.2f} s",
+                      file=sys.stderr, flush=True)
+            else:
+                result = f"unknown tool {fc.name}"
+            responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response={"result": result}))
+        if responses:
+            await session.send_tool_response(function_responses=responses)
 
     async def send_audio(self, session) -> None:
         from google.genai import types
@@ -608,6 +664,8 @@ class Chat:
                         self.handle = update.new_handle
                 if msg.go_away is not None:
                     raise _GoAway(msg.go_away.time_left)
+                if msg.tool_call is not None:
+                    await self.answer_tool_calls(session, msg.tool_call)
                 sc = msg.server_content
                 if sc is None:
                     continue
@@ -677,6 +735,22 @@ class Chat:
             return
         self.mic_q = asyncio.Queue(maxsize=int(1.0 / MIC_CHUNK_S))
         threading.Thread(target=self.mic_thread, daemon=True, name="mic").start()
+        if self.args.knowledge:
+            try:
+                if str(REPO_ROOT) not in sys.path:
+                    sys.path.insert(0, str(REPO_ROOT))
+                from teleop.tahiti import knowledge
+
+                self.knowledge = await asyncio.to_thread(knowledge.load, Path(self.args.knowledge))
+                if self.knowledge is None:
+                    print(f"[voice] no product index in {self.args.knowledge}: Gemini answers without it "
+                          "(build it: teleop/tahiti/knowledge.py build <folder>)", file=sys.stderr, flush=True)
+                else:
+                    m = self.knowledge.meta
+                    print(f"[voice] product knowledge: {m['documents']} documents, {m['chunks']} passages "
+                          f"(built {m['built']})", file=sys.stderr, flush=True)
+            except Exception as e:
+                self.out.state(f"product knowledge unavailable: {str(e)[:120]}")
         client = gemini_client()
         backoff = 1.0
         while not self.stop.is_set():
@@ -776,6 +850,12 @@ def parse_args(argv=None) -> argparse.Namespace:
                         "about -35 dBFS)")
     p.add_argument("--no-monitor", dest="monitor", action="store_false",
                    help="do not play the robot mic on this laptop's speakers")
+    p.add_argument("--knowledge", default=str(DEFAULT_KNOWLEDGE_DIR),
+                   help="product index built by knowledge.py (default %(default)s; used if it exists)")
+    p.add_argument("--no-knowledge", dest="knowledge", action="store_const", const="",
+                   help="no product lookups")
+    p.add_argument("--no-web-search", dest="web_search", action="store_false",
+                   help="Gemini may not use Google Search")
     p.add_argument("--probe", action="store_true",
                    help="list this key's models and try a Live session on each known Live model, then exit")
     p.add_argument("--json", action="store_true", help=argparse.SUPPRESS)   # child of teleop
