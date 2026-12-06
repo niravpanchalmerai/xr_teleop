@@ -45,6 +45,9 @@ OUT_RATE = 24000          # the converter's vocoder makes 22 kHz audio: 24 kHz l
 MAX_SPEAKER_QUEUE_S = 1.0  # robot speaker helper: drop the oldest audio past this much
 MAX_BACKLOG = 2           # mic blocks waiting for the GPU; older ones are dropped (latency must not grow)
 STATS_PERIOD_S = 30.0
+# What the real-time ("tiny") converter loads, under voice_clone/seed-vc/checkpoints/
+LIVE_MODELS = ("models--Plachta--Seed-VC", "models--funasr--campplus", "models--FunAudioLLM--CosyVoice-300M",
+               "hf_cache/models--facebook--wav2vec2-xls-r-300m")
 RESTART_S = 5.0
 LOG_PATH = Path.home() / ".cache" / "xr_teleoperate" / "voice-convert.log"
 
@@ -61,6 +64,12 @@ def _voice_clone():
     """Import voice_clone's realtime module (it sets the model cache and Seed-VC's path)."""
     if not (VOICE_CLONE / "realtime.py").is_file() or not (VOICE_CLONE / "seed-vc").is_dir():
         raise RuntimeError(f"voice_clone not set up at {VOICE_CLONE} (run its setup.sh, or set VOICE_CLONE)")
+    # With every model already downloaded, load them without asking Hugging Face: offline (no
+    # internet on the robot's network) its retries took the start from 5 s to 165 s (2026-12-05).
+    checkpoints = VOICE_CLONE / "seed-vc" / "checkpoints"
+    if all((checkpoints / d).is_dir() for d in LIVE_MODELS):
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     sys.path.insert(0, str(VOICE_CLONE))
     import realtime
 

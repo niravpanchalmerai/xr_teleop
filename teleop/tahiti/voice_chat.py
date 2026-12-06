@@ -71,6 +71,8 @@ MONITOR_PREBUFFER_S = 0.15       # ... and wait for this much after running dry 
 SUBTITLE_HOLD_S = 6.0            # subtitles clear this long after the last word
 SUBTITLE_MAX_CHARS = 280         # the headset shows the newest two lines of each anyway
 RESTART_S = 5.0
+OFFLINE_SIGNS = ("name resolution", "network is unreachable", "no route to host", "connection refused",
+                 "timed out", "getaddrinfo", "cannot connect", "connect call failed")
 DEFAULT_KNOWLEDGE_DIR = Path.home() / ".cache" / "xr_teleoperate" / "knowledge"
 MIC_REPORT_S = 10.0              # mic levels into the log this often
 MAX_GAIN_WHILE_SPEAKING_DB = 6.0 # --speak: mic gain cap while Gemini's voice plays on the robot
@@ -770,7 +772,12 @@ class Chat:
                 text = str(e).splitlines()[0][:160] if str(e) else e.__class__.__name__
                 if "HTTP 404" in text:
                     text = await asyncio.to_thread(self.explain_404, client)
-                self.out.state(f"reconnecting in {backoff:.0f} s: {text}")
+                if any(sign in text.lower() for sign in OFFLINE_SIGNS):
+                    # One steady line (no countdown) while there is no internet: the robot's mic
+                    # still plays on this laptop, and voice conversion needs no internet.
+                    self.out.state("offline: no internet, so no Gemini (retrying); the person is still heard here")
+                else:
+                    self.out.state(f"reconnecting in {backoff:.0f} s: {text}")
                 if self.speaker is not None:
                     self.speaker.clear()
                 try:
